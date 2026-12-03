@@ -36,10 +36,12 @@ func Complete(k *kong.Kong, args []string) []string {
 		// far, with their defaults and environment variables, which are
 		// read here the way Parse reads them.
 		// A bad one doesn't stop the others.
-		restore := readLikeKingpin(k, scanned.given)
-		_ = ctx.Reset()
-		_, _ = ctx.Apply()
-		restore()
+		func() {
+			restore := readLikeKingpin(k, scanned.given)
+			defer restore()
+			_ = ctx.Reset()
+			_, _ = ctx.Apply()
+		}()
 		fillMaps(k)
 		node = ctx.Selected()
 		if node == nil {
@@ -148,7 +150,13 @@ func hintsOf(n *kong.Node) map[string]func() []string {
 	}
 	if h, ok := v.Interface().(actionHinter); ok {
 		for name, f := range h.HintActions() {
-			out[name] = f
+			if prev, exists := out[name]; exists {
+				// Before Go 1.22, all iterations share f.
+				f := f
+				out[name] = func() []string { return append(append([]string(nil), prev()...), f()...) }
+			} else {
+				out[name] = f
+			}
 		}
 	}
 	return out

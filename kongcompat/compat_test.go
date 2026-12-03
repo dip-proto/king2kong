@@ -2,7 +2,7 @@ package kongcompat
 
 import (
 	"bytes"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -118,14 +118,14 @@ var checkCases = [][]string{
 }
 
 func TestCheckMatchesKingpin(t *testing.T) {
-	cases := slices.Concat(checkCases, [][]string{
-		{"store", "create", "--name", "x", "--name", "y"},
-		{"store", "delete", "abc", "--force"},
-		{"store", "delete", "abc", "--force=false"},
-		{"upload", "a", "--verbose", "b"},
-		{"--verbose", "store", "list"},
-		{"store", "create", "--help"},
-	})
+	cases := append(append([][]string(nil), checkCases...),
+		[]string{"store", "create", "--name", "x", "--name", "y"},
+		[]string{"store", "delete", "abc", "--force"},
+		[]string{"store", "delete", "abc", "--force=false"},
+		[]string{"upload", "a", "--verbose", "b"},
+		[]string{"--verbose", "store", "list"},
+		[]string{"store", "create", "--help"},
+	)
 	k := kongParser(t)
 	for _, args := range cases {
 		var st kpState
@@ -226,7 +226,7 @@ func TestModelBeforeParseMatchesKingpin(t *testing.T) {
 	for _, c := range got.Commands {
 		gotCmds = append(gotCmds, c.Name)
 	}
-	if !slices.Equal(gotCmds, wantCmds) {
+	if !reflect.DeepEqual(gotCmds, wantCmds) {
 		t.Errorf("commands = %v, kingpin had %v", gotCmds, wantCmds)
 	}
 	wantSort, gotSort := want.Flags[len(want.Flags)-1], got.Flags[len(got.Flags)-1]

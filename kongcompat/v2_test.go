@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -182,10 +181,10 @@ func kongV2Parser(t *testing.T, opts ...kong.Option) *kong.Kong {
 
 func TestCheckMatchesKingpinV2(t *testing.T) {
 	t.Setenv("TOOL_TOKEN", "")
-	cases := slices.Concat(checkCases, [][]string{
-		{"store", "delete", "abc", "--no-force"},
-		{"--no-verbose", "store", "list"},
-	})
+	cases := append(append([][]string(nil), checkCases...),
+		[]string{"store", "delete", "abc", "--no-force"},
+		[]string{"--no-verbose", "store", "list"},
+	)
 	forEachV2(t, func(t *testing.T, r kingpinV2Release) {
 		k := kongV2Parser(t)
 		for _, args := range cases {

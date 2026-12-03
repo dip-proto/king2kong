@@ -56,7 +56,7 @@ func (r ErrorReporter) FatalIfError(err error, format string, args ...any) {
 	if format != "" {
 		prefix = fmt.Sprintf(format, args...) + ": "
 	}
-	r.Errorf(prefix+"%s", err)
+	r.Errorf("%s%s", prefix, err)
 	r.exit(1)
 }
 
