@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/alecthomas/kong"
 )
@@ -25,6 +26,10 @@ import (
 // Usage goes to the parser's Stdout, and the parser's Exit is called
 // wherever kingpin would have exited.
 func Parse(k *kong.Kong, args []string, uc *UsageContext) (string, error) {
+	return parseWithApp(nil, k, args, uc)
+}
+
+func parseWithApp(a *Application, k *kong.Kong, args []string, uc *UsageContext) (string, error) {
 	if version == 2 {
 		expanded, err := ExpandArgs(args)
 		if err != nil {
@@ -78,14 +83,14 @@ func Parse(k *kong.Kong, args []string, uc *UsageContext) (string, error) {
 		}
 	}
 
-	// kingpin printed the version before checking any value or handling
-	// --help, as long as the command line up to the flag made sense.
-	// kong prints it from a hook that runs before any check, so the flag is
-	// parsed alone.
-	if i := versionFlagIndex(k, flags); i >= 0 {
-		if _, err := scan(k, args[:i+1], true); err == nil {
-			_, err := k.Parse(args[i : i+1])
-			return "", err
+	// kingpin printed the version before checking any value or handling --help, as long as the command line up to the flag made sense.
+	// If Exit returns, as with Terminate(nil), kingpin went on parsing the rest, so the flag is only stripped right before kong parses, to keep kong from printing and exiting again.
+	sawVersion := false
+	if i, vf := versionFlagAt(k, flags); i >= 0 {
+		if s, err := scan(k, args[:i+1], true); err == nil && s.given[vf.Value] {
+			fmt.Fprintln(k.Stdout, kongVar(k, "version"))
+			k.Exit(0)
+			sawVersion = true
 		}
 	}
 
@@ -127,10 +132,8 @@ func Parse(k *kong.Kong, args []string, uc *UsageContext) (string, error) {
 		// kingpin went on to show the usage of what it recognized.
 		var targetPath []*kong.Node
 		if len(target) > 0 {
-			s := newChecker(target, true)
-			s.sawHelp = true
-			s.enter(k.Model.Node)
-			if err := s.run(); err != nil {
+			s, err := scanHelp(k, target)
+			if err != nil {
 				fmt.Fprintf(k.Stderr, "%s: error: %s\n", k.Model.Name, err)
 				k.Exit(1)
 			}
@@ -152,15 +155,34 @@ func Parse(k *kong.Kong, args []string, uc *UsageContext) (string, error) {
 		}
 		return "", err
 	}
+	kongArgs := args
+	if scanned.sawHelp || sawVersion {
+		kongArgs = stripFlags(k, scanned, args, scanned.sawHelp, sawVersion)
+	}
+	pending := prepareElementActions(a, k, scanned)
+	if pending != nil {
+		pendingActions.Store(k, pending)
+		defer pendingActions.Delete(k)
+	}
 	// keepUnselected goes first and clears the variables of unselected
 	// values, so readLikeKingpin never looks them up.
-	keep := keepUnselected(k, path)
-	restore := readLikeKingpin(k, scanned.given)
-	kctx, err := k.Parse(dashAsEmpty(args))
-	restore()
-	keep()
+	kctx, err := func() (*kong.Context, error) {
+		keep := keepUnselected(k, path)
+		defer keep()
+		restore := readLikeKingpin(k, scanned.given)
+		defer restore()
+		return k.Parse(dashAsEmpty(kongArgs))
+	}()
 	if err != nil {
+		if pending != nil && pending.actionErr != nil {
+			return "", pending.actionErr
+		}
 		return "", valueError(k, err)
+	}
+	if pending != nil {
+		if err := pending.runRemaining(); err != nil {
+			return "", err
+		}
 	}
 	return FullCommand(kctx), nil
 }
@@ -359,7 +381,7 @@ func PrintUsage(k *kong.Kong, args []string, uc *UsageContext) {
 		k.FatalIfErrorf(err)
 		args = expanded
 	}
-	s, err := scan(k, args, true)
+	s, err := scanHelp(k, args)
 	k.FatalIfErrorf(err)
 	k.FatalIfErrorf(usageAt(k.Stdout, k, s.path, uc))
 }
@@ -391,6 +413,291 @@ func HelpEnvar(name string) kong.Option {
 // options run, and would read the variable.
 var helpEnvars sync.Map
 
+// elementActions holds the actions FlagAction and ArgAction registered, by parser.
+// kong.Kong has nowhere to keep them, so they stay here for the life of the program.
+var elementActions sync.Map
+
+// elementActionSet holds the actions of flags and of arguments, by name.
+type elementActionSet struct {
+	flags, args map[string][]Action
+}
+
+// FlagAction registers an Action callback to run when the named flag is given on the command line.
+func FlagAction(name string, fn Action) kong.Option {
+	return addElementAction(name, fn, false)
+}
+
+// ArgAction registers an Action callback to run when the named positional argument is given on the command line.
+func ArgAction(name string, fn Action) kong.Option {
+	return addElementAction(name, fn, true)
+}
+
+// addElementAction is applied with the other options, before any PostBuild one, so Values knows whether parsing needs its action hook.
+func addElementAction(name string, fn Action, arg bool) kong.Option {
+	return kong.OptionFunc(func(k *kong.Kong) error {
+		if fn == nil {
+			return nil
+		}
+		v, _ := elementActions.LoadOrStore(k, &elementActionSet{flags: map[string][]Action{}, args: map[string][]Action{}})
+		set := v.(*elementActionSet)
+		actions := set.flags
+		if arg {
+			actions = set.args
+		}
+		actions[name] = append(actions[name], fn)
+		return nil
+	})
+}
+
+type flagActioner interface {
+	FlagActions() map[string][]Action
+}
+
+type argActioner interface {
+	ArgActions() map[string][]Action
+}
+
+var (
+	flagActionerType = reflect.TypeOf((*flagActioner)(nil)).Elem()
+	argActionerType  = reflect.TypeOf((*argActioner)(nil)).Elem()
+)
+
+// mayHaveActions reports whether k registered actions or one of cmds may give some, so a parse with none can skip them altogether.
+func mayHaveActions(k *kong.Kong, cmds []*kong.Node) bool {
+	if _, ok := elementActions.Load(k); ok {
+		return true
+	}
+	for _, n := range cmds {
+		if n.Target.IsValid() && givesActions(n.Target.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// givesActions reports whether a command struct of type t has FlagActions or ArgActions methods, itself or in a struct it embeds with an embed tag.
+// It looks at types only, so it may answer yes for a nil embedded pointer that collectNodeActions skips.
+// outer lists the structs t is embedded in, so a struct embedding itself through a pointer kong ignores is only looked at once.
+func givesActions(t reflect.Type, outer ...reflect.Type) bool {
+	pt := t
+	if t.Kind() != reflect.Pointer {
+		pt = reflect.PointerTo(t)
+	}
+	if pt.Implements(flagActionerType) || pt.Implements(argActionerType) {
+		return true
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	for _, o := range outer {
+		if o == t {
+			return false
+		}
+	}
+	for i := 0; i < t.NumField(); i++ {
+		if f := t.Field(i); taggedEmbed(f) && givesActions(f.Type, append(outer, t)...) {
+			return true
+		}
+	}
+	return false
+}
+
+// taggedEmbed reports whether kong merges the flags and arguments of field f into its command, because of an embed tag.
+func taggedEmbed(f reflect.StructField) bool {
+	if f.Anonymous || !f.IsExported() {
+		return false
+	}
+	if raw, ok := f.Tag.Lookup("kong"); ok {
+		if raw == "-" {
+			return false
+		}
+		if hasKongTagKey(raw, "embed") {
+			return true
+		}
+	}
+	_, ok := f.Tag.Lookup("embed")
+	return ok
+}
+
+// hasKongTagKey reports whether a kong:"..." struct tag contains key outside single-quoted values.
+func hasKongTagKey(raw, want string) bool {
+	inQuote := false
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) {
+			if raw[i] == '\'' && (i == 0 || raw[i-1] != '\\') {
+				inQuote = !inQuote
+				continue
+			}
+			if inQuote || raw[i] != ',' {
+				continue
+			}
+		}
+		item := strings.TrimSpace(raw[start:i])
+		if k, _, _ := strings.Cut(item, "="); strings.TrimSpace(k) == want {
+			return true
+		}
+		start = i + 1
+	}
+	return false
+}
+
+// collectNodeActions adds the actions the command struct v gives through its FlagActions and ArgActions methods to flags and args.
+func collectNodeActions(v reflect.Value, flags, args map[string][]Action) {
+	if !v.IsValid() {
+		return
+	}
+	ptr := v
+	if ptr.Kind() != reflect.Pointer && ptr.CanAddr() {
+		ptr = ptr.Addr()
+	}
+	if ptr.CanInterface() {
+		if fa, ok := ptr.Interface().(flagActioner); ok {
+			mergeActions(flags, fa.FlagActions())
+		}
+		if aa, ok := ptr.Interface().(argActioner); ok {
+			mergeActions(args, aa.ArgActions())
+		}
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		if taggedEmbed(t.Field(i)) {
+			collectNodeActions(v.Field(i), flags, args)
+		}
+	}
+}
+
+func mergeActions(dst, src map[string][]Action) {
+	for name, list := range src {
+		dst[name] = append(dst[name], list...)
+	}
+}
+
+// pendingElementState runs the actions of one parse.
+type pendingElementState struct {
+	flags, args map[string][]Action
+	pctx        *ParseContext
+	// elements keeps the scanned elements, even if an action changes pctx.Elements.
+	elements ParseElements
+	consumed []bool
+	// queued lists the elements of each flag and argument, in command-line order, until their actions run.
+	queued    map[*kong.Value][]int
+	actionErr error
+}
+
+// pendingActions holds the state of the parse in progress, by parser.
+var pendingActions sync.Map
+
+// prepareElementActions gathers the actions of the command line scanned found, or returns nil if there are none.
+func prepareElementActions(a *Application, k *kong.Kong, scanned *checker) *pendingElementState {
+	if !mayHaveActions(k, scanned.path) {
+		return nil
+	}
+	s := &pendingElementState{flags: map[string][]Action{}, args: map[string][]Action{}}
+	if v, ok := elementActions.Load(k); ok {
+		set := v.(*elementActionSet)
+		mergeActions(s.flags, set.flags)
+		mergeActions(s.args, set.args)
+	}
+	for _, n := range scanned.path {
+		collectNodeActions(n.Target, s.flags, s.args)
+	}
+	if len(s.flags) == 0 && len(s.args) == 0 {
+		return nil
+	}
+	s.pctx = newParseContext(a, scanned)
+	s.elements = scanned.elements
+	s.consumed = make([]bool, len(s.elements))
+	s.queued = map[*kong.Value][]int{}
+	for i, el := range s.elements {
+		switch {
+		case el.OneOf.Flag != nil:
+			v := el.OneOf.Flag.flag.Value
+			s.queued[v] = append(s.queued[v], i)
+		case el.OneOf.Arg != nil:
+			v := el.OneOf.Arg.arg
+			s.queued[v] = append(s.queued[v], i)
+		}
+	}
+	return s
+}
+
+func (s *pendingElementState) runElement(i int) error {
+	s.consumed[i] = true
+	el := s.elements[i]
+	var list []Action
+	switch {
+	case el.OneOf.Flag != nil:
+		list = s.flags[el.OneOf.Flag.flag.Name]
+	case el.OneOf.Arg != nil:
+		list = s.args[el.OneOf.Arg.arg.Name]
+	}
+	for _, fn := range list {
+		if fn == nil {
+			continue
+		}
+		if err := callAction(fn, el, s.pctx); err != nil {
+			s.actionErr = err
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *pendingElementState) runRemaining() error {
+	for i := range s.elements {
+		if s.consumed[i] {
+			continue
+		}
+		if err := s.runElement(i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runPendingElementAction runs flag and argument actions in command-line order while kong applies the parsed path, so a flag's action can reject input before a later command's AfterApply hook runs.
+func runPendingElementAction(ctx *kong.Context, path *kong.Path) error {
+	if path == nil || path.Resolved {
+		return nil
+	}
+	v, ok := pendingActions.Load(ctx.Kong)
+	if !ok {
+		return nil
+	}
+	s := v.(*pendingElementState)
+	switch {
+	case path.Flag != nil:
+		// Each time a flag is given gets a path entry of its own.
+		if q := s.queued[path.Flag.Value]; len(q) > 0 {
+			s.queued[path.Flag.Value] = q[1:]
+			return s.runElement(q[0])
+		}
+	case path.Positional != nil:
+		// A positional argument gets a single path entry, even when it takes several values.
+		q := s.queued[path.Positional]
+		delete(s.queued, path.Positional)
+		for _, i := range q {
+			if err := s.runElement(i); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // HelpPrinter returns a kong help printer rendering kingpin's usage, for
 // parsers whose --help kong handles itself.
 func HelpPrinter(uc *UsageContext) kong.HelpPrinter {
@@ -399,28 +706,109 @@ func HelpPrinter(uc *UsageContext) kong.HelpPrinter {
 	}
 }
 
-// versionFlagIndex returns the position in args of the application's
-// kong.VersionFlag, or -1.
-func versionFlagIndex(k *kong.Kong, args []string) int {
+// versionFlagAt finds the application's version flag in args, returning its position and the flag, or -1 and nil.
+func versionFlagAt(k *kong.Kong, args []string) (int, *kong.Flag) {
+	shortFlags := map[rune]*kong.Flag{}
 	for _, f := range k.Model.Flags {
-		if f.Target.Type() != reflect.TypeOf(kong.VersionFlag(false)) {
+		if f.Short != 0 {
+			shortFlags[f.Short] = f
+		}
+	}
+	for _, f := range k.Model.Flags {
+		if !isVersionFlag(f) {
 			continue
 		}
 		for i, a := range args {
-			if a == "--"+f.Name || f.Short != 0 && a == "-"+string(f.Short) {
-				return i
+			if a == "--"+f.Name {
+				return i, f
+			}
+			if f.Short == 0 || !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") || len(a) < 2 {
+				continue
+			}
+			for _, r := range a[1:] {
+				if r == f.Short {
+					return i, f
+				}
+				sf, ok := shortFlags[r]
+				if !ok || !valueless(sf) {
+					break
+				}
 			}
 		}
 	}
-	return -1
+	return -1, nil
+}
+
+func isVersionFlag(f *kong.Flag) bool {
+	return f.Target.Type() == reflect.TypeOf(kong.VersionFlag(false))
 }
 
 func isHelpCommand(n *kong.Node) bool {
-	if !n.Target.IsValid() {
+	if !n.Target.IsValid() || !n.Target.CanAddr() {
 		return false
 	}
 	_, ok := n.Target.Addr().Interface().(*HelpCommand)
 	return ok
+}
+
+// stripFlags drops the help and version flags from args, up to "--", when Exit returned instead of terminating, so kong doesn't print them or call Exit a second time.
+// The flags s found in scope tell which arguments are flag values.
+func stripFlags(k *kong.Kong, s *checker, args []string, dropHelp, dropVersion bool) []string {
+	dropLong := map[string]bool{}
+	dropShort := map[rune]bool{}
+	for _, f := range k.Model.Flags {
+		if dropHelp && f.Name == "help" || dropVersion && isVersionFlag(f) {
+			dropLong[f.Name] = true
+			if f.Short != 0 {
+				dropShort[f.Short] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(args))
+	expectVal := false
+	for i, a := range args {
+		switch {
+		case expectVal:
+			expectVal = false
+			out = append(out, a)
+		case a == "--":
+			return append(out, args[i:]...)
+		case strings.HasPrefix(a, "--"):
+			name, _, hasEq := strings.Cut(a[2:], "=")
+			if dropLong[name] {
+				continue
+			}
+			if f, ok := s.long[name]; ok && !hasEq && !valueless(f) {
+				expectVal = true
+			}
+			out = append(out, a)
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			var kept strings.Builder
+			rest := a[1:]
+			for idx := 0; idx < len(rest); {
+				r, size := utf8.DecodeRuneInString(rest[idx:])
+				if dropShort[r] {
+					idx += size
+					continue
+				}
+				if f, ok := s.short[rest[idx:idx+size]]; ok && !valueless(f) {
+					kept.WriteString(rest[idx:])
+					if idx+size == len(rest) {
+						expectVal = true
+					}
+					break
+				}
+				kept.WriteString(rest[idx : idx+size])
+				idx += size
+			}
+			if kept.Len() > 0 {
+				out = append(out, "-"+kept.String())
+			}
+		default:
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func without(args []string, drop string) []string {
@@ -516,7 +904,8 @@ func isPath(v *kong.Value) bool {
 // default of a value missing from the command line.
 // An empty default counts.
 func checkDefault(v *kong.Value) error {
-	text, ok := envValue(v)
+	text, fromEnv := envValue(v)
+	ok := fromEnv
 	if !ok {
 		text, ok = v.Default, v.HasDefault
 	}
@@ -526,6 +915,11 @@ func checkDefault(v *kong.Value) error {
 	for _, t := range valueParts(v, text) {
 		if err := checkValue(v, t); err != nil {
 			return err
+		}
+		if fromEnv || !emptyEnumDefault(v) {
+			if err := checkEnumValue(v, t); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

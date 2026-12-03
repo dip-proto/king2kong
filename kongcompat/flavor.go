@@ -19,3 +19,7 @@ func v2From23() bool {
 // Action is the type of kingpin's callbacks, for code that kept values of
 // it.
 type Action func(element *ParseElement, context *ParseContext) error
+
+func callAction(fn Action, element *ParseElement, ctx *ParseContext) error {
+	return fn(element, ctx)
+}

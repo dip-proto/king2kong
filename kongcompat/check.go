@@ -46,6 +46,14 @@ func scan(k *kong.Kong, args []string, syntaxOnly bool) (*checker, error) {
 	return s, s.run()
 }
 
+// scanHelp is scan for a command line whose usage is shown, as kingpin read it after --help: only the syntax counts, and default commands are not entered.
+func scanHelp(k *kong.Kong, args []string) (*checker, error) {
+	s := newChecker(args, true)
+	s.sawHelp = true
+	s.enter(k.Model.Node)
+	return s, s.run()
+}
+
 func newChecker(args []string, syntaxOnly bool) *checker {
 	return &checker{
 		syntaxOnly: syntaxOnly,
@@ -208,10 +216,7 @@ func (s *checker) scan() error {
 				if !cumulative(arg) {
 					s.nextArg++
 				}
-				if !s.syntaxOnly {
-					s.badValue(checkValue(arg, t.value))
-				}
-				s.badValue(s.checkEnum(arg, t.value))
+				s.checkParts(arg, t.value)
 				continue
 			}
 			if cmd := s.command(t.value); cmd != nil {
@@ -293,11 +298,19 @@ func (s *checker) flag(t token) error {
 	}
 	value := v.value
 	element.Value = &value
-	if !s.syntaxOnly {
-		s.badValue(checkValue(flag.Value, v.value))
-	}
-	s.badValue(s.checkEnum(flag.Value, v.value))
+	s.checkParts(flag.Value, v.value)
 	return nil
+}
+
+// checkParts checks each value text gives v on the command line, unless only the syntax is checked.
+func (s *checker) checkParts(v *kong.Value, text string) {
+	if s.syntaxOnly {
+		return
+	}
+	for _, part := range cliParts(v, text) {
+		s.badValue(checkValue(v, part))
+		s.badValue(checkEnumValue(v, part))
+	}
 }
 
 // badValue records the first bad value, which kingpin only reported after
@@ -342,9 +355,18 @@ func isCompletionFlag(name string) bool {
 	return strings.HasPrefix(name, "completion-")
 }
 
-// checkEnum rejects a value outside an enum, as kingpin's EnumVar did.
-func (s *checker) checkEnum(v *kong.Value, value string) error {
-	if v.Enum == "" || s.syntaxOnly {
+// cliParts splits a value given on the command line the way kong will.
+// kong never splits positional arguments, and a newline separator is only meant for multi-line defaults and environment variables.
+func cliParts(v *kong.Value, text string) []string {
+	if v.Flag == nil || separator(v) == '\n' {
+		return []string{text}
+	}
+	return valueParts(v, text)
+}
+
+// checkEnumValue rejects a value outside an enum, as kingpin's EnumVar did.
+func checkEnumValue(v *kong.Value, value string) error {
+	if v.Enum == "" {
 		return nil
 	}
 	options := v.EnumSlice()

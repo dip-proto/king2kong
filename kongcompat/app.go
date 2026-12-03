@@ -45,7 +45,7 @@ func New(cli any, name, help string, options ...kong.Option) *Application {
 	opts = append(opts, newOptions...)
 	opts = append(opts, CommandVars())
 	k := kong.Must(cli, append(opts, options...)...)
-	app := &Application{Kong: k, Name: name, Help: help, Grammar: cli}
+	app := &Application{Kong: k, Name: k.Model.Name, Help: k.Model.Help, Grammar: cli}
 	app.HelpFlag = app.GetFlag("help")
 	return app
 }
@@ -150,7 +150,7 @@ func (a *Application) GetFlag(name string) *FlagClause {
 func (a *Application) Parse(args []string) (string, error) {
 	a.sync()
 	a.parsed = true
-	return Parse(a.Kong, args, a.usage)
+	return parseWithApp(a, a.Kong, args, a.usage)
 }
 
 // ParseContext walks args through the grammar without setting any value, as
@@ -166,11 +166,16 @@ func (a *Application) ParseContext(args []string) (*ParseContext, error) {
 		args = expanded
 	}
 	s, err := scan(a.Kong, args, true)
+	return newParseContext(a, s), err
+}
+
+// newParseContext describes what s found on the command line.
+func newParseContext(a *Application, s *checker) *ParseContext {
 	ctx := &ParseContext{Application: a, Elements: s.elements, path: s.path}
 	if len(s.path) > 1 {
 		ctx.SelectedCommand = newCmdClause(s.path[len(s.path)-1])
 	}
-	return ctx, err
+	return ctx
 }
 
 // Model returns the data model usage templates see.

@@ -395,13 +395,18 @@ func clause(v *kong.Value, short rune, placeholder string, hidden bool) *ClauseM
 // valueParts splits a default or an environment variable into the values
 // of a list or a map.
 func valueParts(v *kong.Value, text string) []string {
-	switch {
-	case v.IsMap() && v.Tag.MapSep != -1:
-		return kong.SplitEscaped(text, v.Tag.MapSep)
-	case cumulative(v) && v.Tag.Sep != -1:
-		return kong.SplitEscaped(text, v.Tag.Sep)
+	if sep := separator(v); sep != -1 && (v.IsMap() || cumulative(v)) {
+		return kong.SplitEscaped(text, sep)
 	}
 	return []string{text}
+}
+
+// separator returns the rune that separates the values of v: the map separator for a map, the list separator otherwise, or -1 for none.
+func separator(v *kong.Value) rune {
+	if v.IsMap() {
+		return v.Tag.MapSep
+	}
+	return v.Tag.Sep
 }
 
 // emptyEnumDefault reports whether v is an optional enum with an empty

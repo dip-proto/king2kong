@@ -32,6 +32,9 @@ func checkValue(v *kong.Value, value string) error {
 			_, err := strconv.ParseBool(value)
 			return err
 		}
+	} else if t.Kind() == reflect.Bool && v.Tag.Type == "boolarg" {
+		_, err := strconv.ParseBool(value)
+		return err
 	}
 	switch {
 	case t == reflect.TypeOf(net.IP{}):
@@ -44,8 +47,8 @@ func checkValue(v *kong.Value, value string) error {
 			return fmt.Errorf("invalid URL: %s", err)
 		}
 		return nil
-	case t == reflect.TypeOf(time.Duration(0)) && !v2From23():
-		_, err := time.ParseDuration(value)
+	case t == reflect.TypeOf(time.Duration(0)):
+		_, err := parseDuration(value)
 		return err
 	case t == reflect.TypeOf(map[string]string{}):
 		if !strings.ContainsAny(value, ":=") {
@@ -108,10 +111,16 @@ func Values() kong.Option {
 			}),
 			kong.PostBuild(func(k *kong.Kong) error {
 				values(k.Model.Node, func(v *kong.Value) {
-					if v.Flag == nil && v.Target.Kind() == reflect.Slice && !reflect.PointerTo(v.Target.Type()).Implements(mapperValue) {
+					if v.Flag == nil && (v.Target.Kind() == reflect.Slice || v.Target.Kind() == reflect.Map) && !reflect.PointerTo(v.Target.Type()).Implements(mapperValue) {
 						v.Mapper = argList{v.Mapper}
 					}
 				})
+				// kong calls the hook for every step of every parse, so only parsers with actions get it.
+				var cmds []*kong.Node
+				nodes(k.Model.Node, func(n *kong.Node) { cmds = append(cmds, n) })
+				if mayHaveActions(k, cmds) {
+					return kong.WithAfterApply(runPendingElementAction).Apply(k)
+				}
 				return nil
 			}),
 		} {
@@ -133,12 +142,13 @@ type argList struct{ kong.Mapper }
 func (m argList) Decode(ctx *kong.DecodeContext, target reflect.Value) error {
 	t := ctx.Scan.Peek()
 	s, ok := t.Value.(string)
-	if t.Type != kong.FlagValueToken || !ok || ctx.Value.Tag.Sep == -1 {
+	sep := separator(ctx.Value)
+	if t.Type != kong.FlagValueToken || !ok || sep == -1 {
 		return m.Mapper.Decode(ctx, target)
 	}
 	ctx.Scan.Pop()
 	var tokens []kong.Token
-	for _, part := range kong.SplitEscaped(s, ctx.Value.Tag.Sep) {
+	for _, part := range kong.SplitEscaped(s, sep) {
 		tokens = append(tokens, kong.Token{Type: kong.FlagValueToken, Value: part})
 	}
 	return m.Mapper.Decode(ctx.WithScanner(kong.ScanFromTokens(tokens...)), target)
@@ -366,6 +376,14 @@ func valueError(k *kong.Kong, err error) error {
 	for {
 		inner := errors.Unwrap(err)
 		if inner == nil {
+			// kong doesn't wrap envar errors, it formats them as "<flag>: <err> (from envar NAME=\"val\")".
+			msg := err.Error()
+			if i := strings.LastIndex(msg, " (from envar "); i > 0 && strings.HasSuffix(msg, ")") {
+				body := msg[:i]
+				if prefix, rest, ok := strings.Cut(body, ": "); ok && names(prefix) {
+					return errors.New(rest)
+				}
+			}
 			return err
 		}
 		// Only drop the prefix that names a flag or argument.
