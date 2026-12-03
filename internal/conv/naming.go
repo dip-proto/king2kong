@@ -152,6 +152,10 @@ func (prog *Program) identFromName(name string) string {
 // exported returns the exported spelling of an identifier, with initialisms
 // in upper case: httpMethods becomes HTTPMethods, sslCACert becomes SSLCACert.
 func (prog *Program) exported(name string) string {
+	name = strings.TrimLeft(name, "_")
+	if name == "" {
+		return "Field"
+	}
 	words := camelCase(name)
 	var b strings.Builder
 	for i, w := range words {

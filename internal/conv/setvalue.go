@@ -24,7 +24,7 @@ func (c *converter) convertCustomValues() {
 		case b.dstVar != nil:
 			t = b.dstVar.Type()
 		}
-		named, ok := deref(t).(*types.Named)
+		named, ok := types.Unalias(deref(t)).(*types.Named)
 		if !ok {
 			c.issue(b.cl.pos, "%s %q: SetValue on a value the tool cannot follow", b.cl.kind, b.cl.name)
 			continue

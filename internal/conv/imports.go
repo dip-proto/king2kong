@@ -52,7 +52,7 @@ func regroupImports(original, rendered []byte, module string, isKingpin func(pat
 	for _, g := range groups {
 		var kept []importSpec
 		for _, s := range g {
-			if f, ok := final[s.path]; ok {
+			if f, ok := final[s.path]; ok && !placed[s.path] {
 				s.name = f.name
 				kept = append(kept, s)
 				placed[s.path] = true

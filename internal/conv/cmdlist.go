@@ -479,12 +479,18 @@ func (c *converter) declareListCLIs() {
 	}
 }
 
-// freeLocalIn returns the first candidate no identifier of fd uses.
+// freeLocalIn returns the first candidate that fd doesn't already use as an identifier or package name.
 func (c *converter) freeLocalIn(fd *dst.FuncDecl, candidates ...string) string {
 	used := map[string]bool{}
+	names := c.prog.Packages[0].importNames()
 	dst.Inspect(fd, func(n dst.Node) bool {
 		if id, ok := n.(*dst.Ident); ok {
 			used[id.Name] = true
+			if id.Path != "" {
+				if name, err := names.ResolvePackage(id.Path); err == nil {
+					used[name] = true
+				}
+			}
 		}
 		return true
 	})

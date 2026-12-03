@@ -241,6 +241,10 @@ func (p *Plan) compositeInits(ci *ctorInfo, cl *dst.CompositeLit, t types.Type) 
 func (p *Plan) classifyInit(ci *ctorInfo, f *types.Var, e dst.Expr) ctorItem {
 	pkg := ci.decl.pkg
 	item := ctorItem{field: f, expr: e, text: f.Name() + " = " + render(e)}
+	if p.g.prog.isKingpinType(f.Type()) || p.g.prog.isKingpinType(pkg.typeOf(e)) {
+		item.kind = ctorRegistration
+		return item
+	}
 	if v, ok := pkg.objectOf(e).(*types.Var); ok {
 		if _, isParam := ci.params[v]; isParam {
 			item.param = v

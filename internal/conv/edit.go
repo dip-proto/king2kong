@@ -471,14 +471,32 @@ func importNameAvoiding(imports map[string]string, path, name string, taken map[
 		}
 		return false
 	}
-	candidates := []string{name}
+	cleanName := sanitizeIdent(name)
+	if cleanName == "" {
+		cleanName = "pkg"
+	}
+	candidates := []string{cleanName}
 	if preferred := preferredAliases[path]; preferred != "" {
 		candidates = append(candidates, preferred)
 	}
-	candidates = append(candidates, strings.ToLower(filepath.Base(filepath.Dir(path)))+name)
+	if dir := filepath.Base(filepath.Dir(path)); dir != "." && dir != "/" && dir != "" {
+		if pref := sanitizeIdent(strings.ToLower(dir) + cleanName); pref != "" {
+			candidates = append(candidates, pref)
+		}
+	}
 	alias := firstFree(used, candidates...)
 	imports[path] = alias
 	return alias
+}
+
+func sanitizeIdent(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || b.Len() > 0 && r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimLeft(b.String(), "_")
 }
 
 // importNames resolves import paths to the names the package's imports

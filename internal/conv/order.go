@@ -193,7 +193,7 @@ func (c *converter) addFlagOrders(nodes []*node) {
 	taken := c.programUses("FlagOrder")
 	for _, t := range typs {
 		inherited := slices.ContainsFunc(embeddedClosure(t), func(e *types.Named) bool {
-			return slices.Equal(orders[e], orders[t])
+			return ordered(e) && slices.Equal(orders[e], orders[t])
 		})
 		loc, ok := c.ed.typeSpecs[t.Obj()]
 		if inherited || !ok || !c.prog.owns(t.Obj().Pkg()) {

@@ -247,12 +247,16 @@ func generatedMethods() map[string]bool {
 func (p *Plan) nameFields(t *Tree) {
 	for _, n := range t.nodes {
 		taken := generatedMethods()
-		if n.containerOwn && n.typ != nil {
-			// An unexported field may get exported later, like config to
-			// Config.
-			for _, name := range memberNames(n.typ) {
-				taken[name] = true
-				taken[p.g.prog.exported(name)] = true
+		if n.typ != nil {
+			if n.containerOwn {
+				// An unexported field may get exported later, like config to Config.
+				for _, name := range memberNames(n.typ) {
+					taken[name] = true
+					taken[p.g.prog.exported(name)] = true
+				}
+			} else {
+				// The generated container embeds n.typ, so its type name is already taken.
+				taken[n.typ.Obj().Name()] = true
 			}
 		}
 		for _, ch := range n.children {
