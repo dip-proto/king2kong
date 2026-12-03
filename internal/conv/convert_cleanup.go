@@ -57,7 +57,7 @@ func (c *converter) cleanupWiring() {
 					// what it registered for them.
 					c.issue(p.position(fd), "tests call %s, which only registered flags and now does nothing; check those tests by hand", fn.Name())
 				}
-				del, lowered := c.deletableStmts(p, fd.Body)
+				del, lowered := c.deletableStmts(p, fd)
 				if c.ctors[fn] == nil {
 					for _, s := range fd.Body.List {
 						dst.Inspect(s, func(n dst.Node) bool {
@@ -122,6 +122,9 @@ func (c *converter) reportDroppedFields(p *Package, fd *dst.FuncDecl, s dst.Stmt
 			return true
 		}
 		st := structOf(t)
+		if st == nil {
+			return true
+		}
 		for i, el := range lit.Elts {
 			var f *types.Var
 			val := el
@@ -1028,7 +1031,13 @@ func (c *converter) unusedOutside(p *Package, id *dst.Ident, list []dst.Stmt, de
 // the hooks.
 func (c *converter) boundLater(o types.Object) bool {
 	v, ok := o.(*types.Var)
-	return ok && c.main != nil && slices.ContainsFunc(c.main.bound, func(b boundVar) bool { return b.v == v })
+	if !ok || c.main == nil {
+		return false
+	}
+	if c.main.flags != nil && c.main.flags.v == v {
+		return true
+	}
+	return slices.ContainsFunc(c.main.bound, func(b boundVar) bool { return b.v == v })
 }
 
 func (c *converter) pureAssign(p *Package, s *dst.AssignStmt) bool {
@@ -1555,11 +1564,12 @@ func (c *converter) pruneSignature(p *Package, fd *dst.FuncDecl) {
 	}
 	// Results go once no return gives them a value.
 	// Named ones must also be unused, since a bare return returns them.
-	results := fd.Type.Results
-	if !fixed && results != nil && len(results.List) > 0 && !returnsValues(fd.Body) &&
-		(len(results.List[0].Names) == 0 || c.deadNamedResults(p, fd)) {
-		fd.Type.Results = nil
-		sig.results = true
+	if results := fd.Type.Results; !fixed && results.NumFields() > 0 && !returnsValues(fd.Body) {
+		named := len(results.List[0].Names) > 0
+		if named && c.deadNamedResults(p, fd) || !named && (len(fd.Body.List) == 0 || countReturns(fd.Body) > 0 || c.allKingpinResults(p, results)) {
+			fd.Type.Results = nil
+			sig.results = true
+		}
 	}
 	if fn != nil && (len(sig.params) > 0 || len(sig.nils) > 0 || sig.results) {
 		c.pruned[fn] = sig
@@ -1580,6 +1590,15 @@ func returnsValues(body *dst.BlockStmt) bool {
 		return !found
 	})
 	return found
+}
+
+func (c *converter) allKingpinResults(p *Package, results *dst.FieldList) bool {
+	for _, f := range results.List {
+		if !c.prog.isKingpinType(p.typeOf(f.Type)) {
+			return false
+		}
+	}
+	return true
 }
 
 // deadNamedResults reports whether fd's named results are all kingpin

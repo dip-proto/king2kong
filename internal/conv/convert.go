@@ -364,8 +364,7 @@ func Convert(prog *Program, opts Options) (*Result, error) {
 				c.nm.claim(n.typ, ch.field)
 			}
 		}
-		// convertHints may add Hints and HintActions methods here or on an
-		// embedded type.
+		// hostMethods may add Hints and HintActions methods here or on an embedded type.
 		if slices.ContainsFunc(n.cl.children, func(ch *clause) bool { return len(ch.hintSources) > 0 }) {
 			for _, t := range append([]*types.Named{n.typ}, embeddedClosure(n.typ)...) {
 				c.nm.claim(t, "Hints")
@@ -418,7 +417,9 @@ func Convert(prog *Program, opts Options) (*Result, error) {
 	c.reorderFlags()
 	c.convertVars()
 	c.convertTree()
-	c.convertHints()
+	for _, ms := range c.methodSets() {
+		c.hostMethods(ms)
+	}
 	c.hideOtherFields()
 	c.hideUnusedEmbeds()
 	c.findCommandLists()
@@ -512,7 +513,7 @@ func (c *converter) issue(pos token.Position, format string, args ...any) {
 func (c *converter) hookFor(t *types.Named) *hookSet {
 	h := c.hooks[t]
 	if h == nil {
-		h = &hookSet{beforeParams: map[string]string{}, imports: map[string]string{}}
+		h = &hookSet{beforeParams: map[string]string{}, imports: map[string]string{}, outer: map[string]bool{}}
 		c.hooks[t] = h
 	}
 	return h
@@ -527,6 +528,12 @@ func (c *converter) host(b *binding) (*types.Named, []step) {
 	rest := b.path
 	for i, s := range b.path {
 		if !s.f.Anonymous() {
+			if b.hasCellKey && !s.ptr && c.tagged[s.f] {
+				if n, ok := deref(s.f.Type()).(*types.Named); ok && c.prog.owns(n.Obj().Pkg()) {
+					hostType, rest = n, b.path[i+1:]
+					continue
+				}
+			}
 			break
 		}
 		if n, ok := deref(s.f.Type()).(*types.Named); ok && c.cmdTypes[n] {
@@ -592,12 +599,25 @@ func (c *converter) convertFlags() {
 				c.issue(b.cl.pos, "application flag %q writes somewhere kong cannot reach", b.cl.name)
 				continue
 			}
+			if b.hasCellKey {
+				for _, s := range b.path {
+					if s.f.Anonymous() || s.ptr || c.tagged[s.f] {
+						continue
+					}
+					if n, ok := deref(s.f.Type()).(*types.Named); ok && c.prog.owns(s.f.Pkg()) && c.prog.owns(n.Obj().Pkg()) {
+						c.tagField(b, s.f, c.nm.exportField(c.nm.declaringType(s.f), s.f), `embed:""`)
+					}
+				}
+			}
 			host, rest := c.host(b)
 			if host == nil || !c.prog.owns(host.Obj().Pkg()) {
 				c.issue(b.cl.pos, "flag %q: no command struct to add a field to", b.cl.name)
 				continue
 			}
-			expr := c.relativeExpr(rest, b)
+			expr, ok := c.shadowDstExpr(host, rest, b)
+			if !ok {
+				continue
+			}
 			key := shadowKey{host, expr}
 			if prev := shadows[key]; prev != nil {
 				if prev.tag.String() != b.tag.String() {
@@ -854,16 +874,11 @@ func (c *converter) convertEnumChecks() {
 		done[checkKey{host, val}] = true
 		var list, shown string
 		if v := b.cl.enumVar; v != nil {
-			switch {
-			case v.Pkg() == host.Obj().Pkg():
-				list = v.Name()
-			case v.Exported():
-				list = importName(h.imports, v.Pkg().Path(), v.Pkg().Name()) + "." + v.Name()
-			default:
+			var ok bool
+			if list, ok = c.pkgVarRef(host, v); !ok {
 				c.issue(b.cl.pos, "flag %q: its enum options are not visible from %s", b.cl.name, host.Obj().Name())
 				continue
 			}
-			shown = ""
 		} else {
 			quoted := make([]string, len(b.cl.enum))
 			for i, e := range b.cl.enum {
@@ -902,11 +917,45 @@ func (c *converter) convertEnumChecks() {
 	}
 }
 
+// pkgVarRef returns how the hooks of host name the package-level variable v, importing its package when needed.
+func (c *converter) pkgVarRef(host *types.Named, v *types.Var) (string, bool) {
+	h := c.hookFor(host)
+	pkg := host.Obj().Pkg()
+	if v.Pkg() == pkg {
+		h.outer[v.Name()] = true
+		return v.Name(), true
+	}
+	if !c.visibleFrom(v, pkg) {
+		return "", false
+	}
+	c.imports.add(pkg.Path(), v.Pkg().Path())
+	alias := importName(h.imports, v.Pkg().Path(), v.Pkg().Name())
+	h.outer[alias] = true
+	return alias + "." + v.Name(), true
+}
+
+// shadowDstExpr returns the shadow's destination as an expression usable from host's package, and records any import it needs.
+func (c *converter) shadowDstExpr(host *types.Named, rest []step, b *binding) (string, bool) {
+	if b.dstVar != nil {
+		v := b.dstVar
+		if v.Pkg() == nil || v.Parent() != v.Pkg().Scope() {
+			c.issue(b.cl.pos, "flag %q: its destination %s is not reachable from %s", b.cl.name, v.Name(), host.Obj().Name())
+			return "", false
+		}
+		ref, ok := c.pkgVarRef(host, v)
+		if !ok {
+			c.issue(b.cl.pos, "flag %q: its destination %s is not visible from %s", b.cl.name, v.Name(), host.Obj().Name())
+		}
+		return ref, ok
+	}
+	return c.relativeExpr(rest, b), true
+}
+
 // relativeExpr renders the destination of a shadow relative to its host's
 // receiver, which is spelled "c" here and renamed when the hook is written.
 func (c *converter) relativeExpr(rest []step, b *binding) string {
 	if b.dstVar != nil {
-		return b.dstVar.Pkg().Name() + "." + b.dstVar.Name()
+		return b.dstVar.Name()
 	}
 	parts := []string{"c"}
 	for _, s := range rest {
@@ -916,7 +965,11 @@ func (c *converter) relativeExpr(rest []step, b *binding) string {
 		parts = append(parts, c.finalName(s.f))
 	}
 	parts = append(parts, c.finalName(b.field))
-	return strings.Join(parts, ".")
+	expr := strings.Join(parts, ".")
+	if b.hasCellKey {
+		return expr + "[" + strconv.Quote(b.cellKey) + "]"
+	}
+	return expr
 }
 
 // markStmt returns the statement setting the marker that a flag's action set
@@ -989,12 +1042,10 @@ func (c *converter) addShadow(host *types.Named, name, dstExpr string, b *bindin
 	case b.dstVar != nil:
 		dt = b.dstVar.Type()
 	case b.cell:
-		p, ok := b.field.Type().Underlying().(*types.Pointer)
-		if !ok {
+		if dt = cellType(b); dt == nil {
 			c.issue(b.cl.pos, "flag %q: unexpected destination type", b.cl.name)
 			return
 		}
-		dt = p.Elem()
 	default:
 		dt = b.field.Type()
 	}
@@ -1005,6 +1056,13 @@ func (c *converter) addShadow(host *types.Named, name, dstExpr string, b *bindin
 	_, isMap := dt.Underlying().(*types.Map)
 	fieldType := typeExpr(dt, pkg, h.imports)
 	switch {
+	case b.hasCellKey:
+		mapExpr := strings.TrimSuffix(dstExpr, "["+strconv.Quote(b.cellKey)+"]")
+		initStmt := fmt.Sprintf("if %s == nil {\n%s = %s{}\n}", mapExpr, mapExpr, typeExpr(b.field.Type(), pkg, h.imports))
+		if !slices.Contains(h.after, initStmt) {
+			h.after = append(h.after, initStmt)
+		}
+		h.after = append(h.after, fmt.Sprintf("%s = &c.%s", dstExpr, name))
 	case b.cell:
 		h.after = append(h.after, fmt.Sprintf("%s = &c.%s", dstExpr, name))
 	case b.keepPrior && (isSlice || isMap):
@@ -1305,7 +1363,7 @@ func (%[1]s *%[2]s) AfterApply(ctx *kong.Context, path *kong.Path) error {
 		%[1]s.%[3]s = true
 	}
 	return nil
-}`, recv, m.Obj().Name(), w.markField.Name())
+}`, recv, recvType(m), w.markField.Name())
 	decls, err := snippet(loc.pkg.Name, imports, body)
 	if err != nil {
 		c.issue(token.Position{}, "%v", err)
@@ -1477,7 +1535,7 @@ func (c *converter) convertConstructors() {
 		} else if other == nil {
 			setups[ci.inst] = ci
 		}
-		deletable, _ := c.deletableStmts(ci.decl.pkg, ci.decl.decl.Body)
+		deletable, _ := c.deletableStmts(ci.decl.pkg, ci.decl.decl)
 		// The hook sets injected fields after the other ones, so a field
 		// set both ways would end with the wrong value.
 		set := map[*types.Var]ctorKind{}
@@ -1655,7 +1713,7 @@ func (c *converter) convertConstructors() {
 			}
 			if lit, t, ok := sameConstant(argPkg, args); ok {
 				// A constant of a named type, as time.Second, keeps its type.
-				n := naturalType(argPkg, args[0])
+				n := literalType(lit)
 				if _, basic := t.(*types.Basic); t != nil && !basic {
 					lit = typeExpr(t, pkg, h.imports) + "(" + lit + ")"
 					n = t
@@ -1903,9 +1961,6 @@ func (c *converter) residueHook(ci *ctorInfo, it ctorItem) bool {
 		}
 		return true
 	})
-	if h.outer == nil {
-		h.outer = map[string]bool{}
-	}
 	// The local becomes the receiver: renamed in place, by identity, just
 	// for rendering.
 	var renamed []*dst.Ident

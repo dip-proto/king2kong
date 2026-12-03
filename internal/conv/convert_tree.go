@@ -166,11 +166,7 @@ func (c *converter) convertTree() {
 				b.WriteString("\n" + afterApplySource(names[n], g))
 			}
 			if n.typ == nil {
-				if h, ok := c.hintsMethod(n, root.Types, names[n], "c", imports); !ok {
-					c.reportHints(n)
-				} else if h != "" {
-					b.WriteString("\n" + h)
-				}
+				b.WriteString(c.renderMethodSets(n, root.Types, names[n], imports))
 			}
 			generated = append(generated, b.String())
 		}
@@ -241,11 +237,7 @@ func (c *converter) convertTree() {
 	if len(c.rootVars) > 0 {
 		src.WriteString("\n" + varsMethod(c.rootVars, cliName, "c", c.compatPath, imports))
 	}
-	if h, ok := c.hintsMethod(t.Root, root.Types, cliName, "c", imports); !ok {
-		c.reportHints(t.Root)
-	} else if h != "" {
-		src.WriteString("\n" + h)
-	}
+	src.WriteString(c.renderMethodSets(t.Root, root.Types, cliName, imports))
 	if opts := c.conditionalOptions(root, cliName, imports); opts != "" {
 		src.WriteString("\n" + opts)
 	}
@@ -610,7 +602,11 @@ func (c *converter) renderCond(cd cond, to *types.Package, imports map[string]st
 	// The option is written in another package, which may not see what
 	// the condition names, as a private helper of the registering package.
 	fd, found := c.prog.funcs[cd.fn]
-	if !c.movableWith(cd.pkg, cd.expr, to, func(v *types.Var) bool {
+	if !c.movableWith(cd.pkg, cd.expr, to, func(o types.Object) bool {
+		v, isVar := o.(*types.Var)
+		if !isVar {
+			return false
+		}
 		init := c.localInit(cd, v)
 		return found && init != nil && c.movableTo(fd.pkg, init, to)
 	}) {
@@ -825,9 +821,22 @@ func (c *converter) writeHooks() {
 			continue
 		}
 		recv := c.receiverName(t, strings.ToLower(t.Obj().Name()[:1]))
-		if h.outer[recv] {
-			// The moved constructor code uses that name from outside.
-			recv = firstFree(func(name string) bool { return h.outer[name] || h.beforeParams[name] != "" || isTypeParam(t, name) }, strings.ToLower(t.Obj().Name()[:1]), "cmd", "command")
+		takenRecv := func(name string) bool {
+			if h.outer[name] || h.beforeParams[name] != "" || isTypeParam(t, name) {
+				return true
+			}
+			if h.checksGiven && name == "ctx" {
+				return true
+			}
+			for _, alias := range h.imports {
+				if alias == name {
+					return true
+				}
+			}
+			return false
+		}
+		if takenRecv(recv) {
+			recv = firstFree(takenRecv, strings.ToLower(t.Obj().Name()[:1]), "cmd", "command")
 		}
 		if _, clash := h.beforeParams[recv]; clash && len(h.before) > 0 {
 			c.issue(loc.pkg.position(loc.spec), "the BeforeApply hook of %s would need a parameter named like its receiver, %s; move what the constructor did by hand", t.Obj().Name(), recv)
@@ -874,7 +883,7 @@ func (c *converter) writeHooks() {
 			c.issue(loc.pkg.position(loc.spec), "%v", err)
 			continue
 		}
-		if h.anchor != nil {
+		if h.anchor != nil && h.anchor.pkg == loc.pkg {
 			c.ed.insertAt(h.anchor.pkg, h.anchor.file, h.anchor.decl, decls)
 		} else {
 			c.addMethods(t, decls)

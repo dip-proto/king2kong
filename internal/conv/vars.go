@@ -32,7 +32,10 @@ func (c *converter) convertVars() {
 		// A default computed from locals of main, such as a configuration
 		// loaded before kingpin.New, is computed where main builds the
 		// parser, which is where kingpin.New was.
-		if c.main != nil && v.pkg.Types == root && c.movableWith(v.pkg, v.expr, root, c.visibleAtParser) {
+		if c.main != nil && v.pkg.Types == root && c.movableWith(v.pkg, v.expr, root, func(o types.Object) bool {
+			local, isVar := o.(*types.Var)
+			return isVar && c.visibleAtParser(local)
+		}) {
 			c.main.vars = append(c.main.vars, v)
 			continue
 		}

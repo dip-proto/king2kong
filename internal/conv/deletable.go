@@ -41,7 +41,7 @@ func (c *converter) isInstance(o *object) bool {
 // like a folded constant or an options struct literal.
 func isPureValue(v value) bool {
 	switch v.(type) {
-	case vConst, vObj, vSlice, vNil:
+	case vConst, vObj, vSlice, vMap, vCell, vNil:
 		return true
 	}
 	return false
@@ -58,7 +58,8 @@ func isPureValue(v value) bool {
 // setup prints.
 // Those are replaced by the calls they keep, so the blocks holding them
 // are not deletable.
-func (c *converter) deletableStmts(p *Package, body *dst.BlockStmt) (map[dst.Stmt]bool, map[dst.Stmt][]dst.Stmt) {
+func (c *converter) deletableStmts(p *Package, fd *dst.FuncDecl) (map[dst.Stmt]bool, map[dst.Stmt][]dst.Stmt) {
+	body := fd.Body
 	d := map[dst.Stmt]bool{}
 	lowered := map[dst.Stmt][]dst.Stmt{}
 	lowers := func(s dst.Stmt) bool {
@@ -79,6 +80,14 @@ func (c *converter) deletableStmts(p *Package, body *dst.BlockStmt) (map[dst.Stm
 		}
 		return true
 	})
+	var namedResults []types.Object
+	if fd.Type.Results != nil {
+		for _, f := range fd.Type.Results.List {
+			for _, nm := range f.Names {
+				namedResults = append(namedResults, p.objectOf(nm))
+			}
+		}
+	}
 	// uses maps a local to the statements reading it.
 	uses := map[types.Object][]dst.Stmt{}
 	for _, s := range all {
@@ -86,10 +95,18 @@ func (c *converter) deletableStmts(p *Package, body *dst.BlockStmt) (map[dst.Stm
 		switch s := s.(type) {
 		case *dst.BlockStmt:
 			continue
+		case *dst.ReturnStmt:
+			if len(s.Results) == 0 {
+				for _, o := range namedResults {
+					uses[o] = append(uses[o], s)
+				}
+			}
 		case *dst.IfStmt:
 			// Its own uses are in its condition; the rest are statements
 			// of their own.
 			read = s.Cond
+		case *dst.RangeStmt:
+			read = s.X
 		}
 		dst.Inspect(read, func(n dst.Node) bool {
 			id, ok := n.(*dst.Ident)
@@ -228,6 +245,8 @@ func (c *converter) deletableStmts(p *Package, body *dst.BlockStmt) (map[dst.Stm
 					}
 				} else if pure && s.Tok == token.DEFINE && !hasCallBesides(p, in, s) {
 					ok = usedOnlyByDeletable(s)
+				} else if c.assignsCellField(p, s, vals) && !hasCallBesides(p, in, s) {
+					ok = true
 				} else if root := localRoot(p, s.Lhs); pure && root != nil && !hasCallBesides(p, in, s) {
 					// Changing a local only registrations read, as in
 					// spec.Name += "-copy".
@@ -258,6 +277,21 @@ func (c *converter) deletableStmts(p *Package, body *dst.BlockStmt) (map[dst.Stm
 				if ok && s.Init == nil && len(s.Body.List) == 0 && s.Else == nil {
 					ok = false
 				}
+			case *dst.RangeStmt:
+				rangeLHSOK := true
+				if s.Tok == token.ASSIGN {
+					for _, lhs := range []dst.Expr{s.Key, s.Value} {
+						if isBlank(lhs) {
+							continue
+						}
+						root := localRoot(p, []dst.Expr{lhs})
+						if root == nil || !onlyDeletableRead(s, root) || callsBesides(p, in, lhs) {
+							rangeLHSOK = false
+							break
+						}
+					}
+				}
+				ok = rangeLHSOK && len(s.Body.List) > 0 && allIn(d, s.Body.List) && !rangeCalls(p, s) && !c.hasEffects(p, s.X, true)
 			case *dst.BlockStmt:
 				ok = len(s.List) > 0 && allIn(d, s.List)
 			}
@@ -269,6 +303,58 @@ func (c *converter) deletableStmts(p *Package, body *dst.BlockStmt) (map[dst.Stm
 		changed = changed || len(lowered) > before
 	}
 	return d, lowered
+}
+
+// assignsCellField reports whether s only sets up storage for flag values that the generated AfterApply hook replaces anyway, like `s.files = map[string]*string{}` or `s.files[k] = new(string)`.
+func (c *converter) assignsCellField(p *Package, s *dst.AssignStmt, vals []value) bool {
+	if s.Tok != token.ASSIGN || len(s.Lhs) != 1 || len(s.Rhs) != 1 || len(vals) != 1 {
+		return false
+	}
+	in := c.g.in
+	allBound := func() bool {
+		if in.stmtNonCell[s] || len(in.stmtCells[s]) == 0 {
+			return false
+		}
+		for _, cell := range in.stmtCells[s] {
+			if !c.plan.boundCells[cell] {
+				return false
+			}
+		}
+		return true
+	}
+	switch l := unparen(s.Lhs[0]).(type) {
+	case *dst.SelectorExpr:
+		f, ok := p.objectOf(l.Sel).(*types.Var)
+		if !ok || !f.IsField() || !c.plan.isCellField(f) {
+			return false
+		}
+		switch v := vals[0].(type) {
+		case vCell:
+			return allBound()
+		case vMap:
+			if v.m == nil || !v.m.known || len(v.m.entries) == 0 {
+				return false
+			}
+			for _, ev := range v.m.entries {
+				cell, ok := ev.(vCell)
+				if !ok || !c.plan.boundCells[cell] {
+					return false
+				}
+			}
+			return true
+		}
+	case *dst.IndexExpr:
+		sel, ok := unparen(l.X).(*dst.SelectorExpr)
+		if !ok {
+			return false
+		}
+		f, ok := p.objectOf(sel.Sel).(*types.Var)
+		if !ok || !f.IsField() || !c.plan.isCellField(f) {
+			return false
+		}
+		return allBound()
+	}
+	return false
 }
 
 // localRoot returns the local variable or parameter that assigning to lhs
@@ -484,6 +570,12 @@ func callsBesides(p *Package, in *interp, r dst.Expr) bool {
 			if tv, ok := p.tv(call.Fun); ok && tv.IsType() {
 				return true
 			}
+			if b, ok := p.objectOf(call.Fun).(*types.Builtin); ok {
+				switch b.Name() {
+				case "new", "make", "len", "cap":
+					return true
+				}
+			}
 			if foldsPlainly(p, call) {
 				return true
 			}
@@ -581,7 +673,7 @@ func (c *converter) computeRegOnly() {
 			if fd.decl.Type.Results != nil && len(fd.decl.Type.Results.List) > 0 {
 				continue
 			}
-			d, _ := c.deletableStmts(fd.pkg, fd.decl.Body)
+			d, _ := c.deletableStmts(fd.pkg, fd.decl)
 			if allIn(d, fd.decl.Body.List) {
 				c.regOnly[fn] = true
 				changed = true

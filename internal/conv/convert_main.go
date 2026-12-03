@@ -871,14 +871,16 @@ func (c *converter) rewriteNode(p *Package, cur *dstutil.Cursor) bool {
 			}
 			stmts = append(stmts, s...)
 		}
+		if cur.Index() < 0 {
+			return false
+		}
 		for _, s := range stmts {
 			cur.InsertBefore(s)
 		}
 		cur.Delete()
 		return true
 	case *dst.AssignStmt:
-		if c.isAppSetting(p, n) {
-			cur.Delete()
+		if c.isAppSetting(p, n) && removeStmt(cur) {
 			return true
 		}
 	case *dst.CallExpr:
@@ -898,6 +900,9 @@ func (c *converter) rewriteNode(p *Package, cur *dstutil.Cursor) bool {
 	case *dst.Ident:
 		// Only the names being declared stay; their uses are replaced.
 		if _, isDecl := cur.Parent().(*dst.ValueSpec); isDecl && cur.Name() == "Names" {
+			return false
+		}
+		if _, isField := cur.Parent().(*dst.Field); isField && cur.Name() == "Names" {
 			return false
 		}
 		if as, ok := cur.Parent().(*dst.AssignStmt); ok && cur.Name() == "Lhs" {
@@ -1420,19 +1425,30 @@ func (c *converter) scanPackageSettings() {
 				if recv != nil {
 					continue
 				}
+				canMove := func(e dst.Expr) bool {
+					return fd == mp.local || c.movableTo(root, e, root.Types)
+				}
 				for _, link := range chain {
 					args := link.Args
+					if slices.ContainsFunc(args, func(e dst.Expr) bool { return !canMove(e) }) {
+						continue
+					}
+					arg := func(i int) dst.Expr { return dst.Clone(args[i]).(dst.Expr) }
 					switch c.prog.runtimeCall(root, link) {
 					case "Terminate":
-						mp.exit = dst.Clone(args[0]).(dst.Expr)
+						mp.exit = arg(0)
 					case "Writers":
-						mp.stdout, mp.stderr = dst.Clone(args[0]).(dst.Expr), dst.Clone(args[1]).(dst.Expr)
+						// Writers(f()) passes both writers through one call.
+						if len(args) != 2 {
+							continue
+						}
+						mp.stdout, mp.stderr = arg(0), arg(1)
 					case "Writer":
-						mp.stdout, mp.stderr = dst.Clone(args[0]).(dst.Expr), dst.Clone(args[0]).(dst.Expr)
+						mp.stdout, mp.stderr = arg(0), arg(0)
 					case "UsageWriter":
-						mp.stdout = dst.Clone(args[0]).(dst.Expr)
+						mp.stdout = arg(0)
 					case "ErrorWriter":
-						mp.stderr = dst.Clone(args[0]).(dst.Expr)
+						mp.stderr = arg(0)
 					default:
 						continue
 					}
@@ -1981,7 +1997,7 @@ func (c *converter) pointList(p *Package, s dst.Stmt, body *dst.BlockStmt) bool 
 	if !ok || fd.decl.Body == nil {
 		return false
 	}
-	del, _ := c.deletableStmts(fd.pkg, fd.decl.Body)
+	del, _ := c.deletableStmts(fd.pkg, fd.decl)
 	for _, st := range fd.decl.Body.List {
 		if _, ret := st.(*dst.ReturnStmt); !ret && !del[st] {
 			c.issue(p.position(call), "%s builds its list of commands with more than registrations, which the tool cannot rebuild from the CLI; build the list by hand", fn.Name())

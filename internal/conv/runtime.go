@@ -47,8 +47,7 @@ func (c *converter) convertRuntime() {
 			switch n := cur.Node().(type) {
 			case *dst.ExprStmt:
 				c.bindAtCall(p, cur, n)
-				if call, ok := n.X.(*dst.CallExpr); ok && c.emptied[c.g.in.staticCallee(p, call)] {
-					cur.Delete()
+				if call, ok := n.X.(*dst.CallExpr); ok && c.emptied[c.g.in.staticCallee(p, call)] && removeStmt(cur) {
 					return true, false
 				}
 			case *dst.AssignStmt:
@@ -355,13 +354,34 @@ func asParam(p *Package, arg, bound dst.Expr, t types.Type) (dst.Expr, bool) {
 func naturalType(p *Package, e dst.Expr) types.Type {
 	switch e := unparen(e).(type) {
 	case *dst.BasicLit:
-		kinds := map[token.Token]types.BasicKind{token.INT: types.Int, token.FLOAT: types.Float64, token.IMAG: types.Complex128, token.CHAR: types.Rune, token.STRING: types.String}
-		if k, ok := kinds[e.Kind]; ok {
+		if k, ok := literalKinds[e.Kind]; ok {
 			return types.Typ[k]
 		}
 	case *dst.Ident:
 		if k, ok := p.objectOf(e).(*types.Const); ok {
 			return types.Default(k.Type())
+		}
+	}
+	return nil
+}
+
+var literalKinds = map[token.Token]types.BasicKind{token.INT: types.Int, token.FLOAT: types.Float64, token.IMAG: types.Complex128, token.CHAR: types.Rune, token.STRING: types.String}
+
+// literalType is the type `x := lit` gives x, or nil when lit isn't a plain literal.
+func literalType(lit string) types.Type {
+	e, err := parser.ParseExpr(lit)
+	if err != nil {
+		return nil
+	}
+	if u, ok := e.(*ast.UnaryExpr); ok && (u.Op == token.SUB || u.Op == token.ADD) {
+		e = u.X
+	}
+	switch e := e.(type) {
+	case *ast.BasicLit:
+		return types.Typ[literalKinds[e.Kind]]
+	case *ast.Ident:
+		if e.Name == "true" || e.Name == "false" {
+			return types.Typ[types.Bool]
 		}
 	}
 	return nil
@@ -857,6 +877,19 @@ func typeNode(t types.Type) dst.Expr {
 		return &dst.Ident{Name: t.Obj().Name(), Path: path}
 	}
 	return dst.NewIdent(types.TypeString(t, nil))
+}
+
+// compatCopy returns a copy of e that uses kongcompat where it used kingpin.
+func (c *converter) compatCopy(p *Package, e dst.Expr) dst.Expr {
+	e = dst.Clone(e).(dst.Expr)
+	exports := c.compatExports()
+	dst.Inspect(e, func(n dst.Node) bool {
+		if id, ok := n.(*dst.Ident); ok && id.Path != "" && c.prog.isKingpinPath(id.Path) {
+			c.compatName(p, id, exports)
+		}
+		return true
+	})
+	return e
 }
 
 // compatExports returns the exported top-level names of kongcompat.

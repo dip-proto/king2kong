@@ -2,11 +2,13 @@ package conv
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"go/token"
 	"go/types"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/dave/dst"
@@ -77,8 +79,10 @@ func (c *converter) flavor() string {
 		legacy, origin = true, "kingpin v2 before v2.3.0"
 	}
 	actionParams := "element *ParseElement, context *ParseContext"
+	actionCall := "return fn(element, ctx)"
 	if !c.prog.kingpinV3 {
 		actionParams = "context *ParseContext"
+		actionCall = "return fn(ctx)"
 	}
 	return fmt.Sprintf(`package kongcompat
 
@@ -102,15 +106,27 @@ func v2From23() bool {
 // Action is the type of kingpin's callbacks, for code that kept values of
 // it.
 type Action func(%s) error
-`, origin, v, legacy, actionParams)
+
+func callAction(fn Action, element *ParseElement, ctx *ParseContext) error {
+	%s
+}
+`, origin, v, legacy, actionParams, actionCall)
 }
 
 // convertCommandNames replaces a kingpin command clause kept in a struct only
 // for its FullCommand with a string field holding the command's full name.
 // kongcompat fills that field when the parser is built.
 func (c *converter) convertCommandNames() {
-	for f, loc := range c.ed.fields {
-		if !c.prog.isKingpinType(f.Type()) {
+	var fields []*types.Var
+	for f := range c.ed.fields {
+		if c.isClauseType(f.Type()) {
+			fields = append(fields, f)
+		}
+	}
+	slices.SortFunc(fields, func(a, b *types.Var) int { return cmp.Compare(a.Pos(), b.Pos()) })
+	for _, f := range fields {
+		loc, ok := c.ed.fieldDecl(f)
+		if !ok {
 			continue
 		}
 		owner := c.nm.declaringType(f)
