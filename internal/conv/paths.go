@@ -1,6 +1,9 @@
 package conv
 
-import "go/types"
+import (
+	"go/constant"
+	"go/types"
+)
 
 // step is one field access on the way from a command struct to a flag
 // destination.
@@ -48,14 +51,21 @@ func pathFrom(from, to *object) ([]step, bool) {
 	return nil, false
 }
 
-// fieldHolding finds the field reachable from root that holds cell, and the
-// object it belongs to.
-func fieldHolding(root *object, cell vCell) (*object, *types.Var, bool) {
+// cellHome is where a cell is stored: a field of holder, or the entry of a map field under key.
+type cellHome struct {
+	holder *object
+	field  *types.Var
+	key    string
+	hasKey bool
+}
+
+// fieldHolding finds the field reachable from root that holds cell.
+func fieldHolding(root *object, cell vCell) (cellHome, bool) {
 	seen := map[*object]bool{}
-	var walk func(o *object, depth int) (*object, *types.Var, bool)
-	walk = func(o *object, depth int) (*object, *types.Var, bool) {
+	var walk func(o *object, depth int) (cellHome, bool)
+	walk = func(o *object, depth int) (cellHome, bool) {
 		if o == nil || o.st == nil || seen[o] || depth > 8 {
-			return nil, nil, false
+			return cellHome{}, false
 		}
 		seen[o] = true
 		for i := 0; i < o.st.NumFields(); i++ {
@@ -63,19 +73,23 @@ func fieldHolding(root *object, cell vCell) (*object, *types.Var, bool) {
 			switch v := o.fields[f].(type) {
 			case vCell:
 				if v == cell {
-					return o, f, true
+					return cellHome{holder: o, field: f}, true
 				}
-			case vObj:
-				if h, hf, ok := walk(v.o, depth+1); ok {
-					return h, hf, true
+			case vMap:
+				if v.m != nil {
+					for _, k := range v.m.keys {
+						if c, ok := v.m.entries[k].(vCell); ok && c == cell && k.kind == constant.String {
+							return cellHome{holder: o, field: f, key: k.s, hasKey: true}, true
+						}
+					}
 				}
-			case vPtr:
-				if h, hf, ok := walk(v.o, depth+1); ok {
-					return h, hf, true
+			case vObj, vPtr:
+				if home, ok := walk(structObj(v), depth+1); ok {
+					return home, true
 				}
 			}
 		}
-		return nil, nil, false
+		return cellHome{}, false
 	}
 	return walk(root, 0)
 }

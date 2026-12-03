@@ -58,9 +58,10 @@ type binding struct {
 	keepPrior bool
 	dstExpr   string // Go expression of the destination, for shadows
 	dstVar    *types.Var
-	// cell is set when the destination is a pointer the constructor made
-	// with new(T) and stored in field: the shadow's address replaces it.
-	cell bool
+	// cell is set when the constructor allocated the destination itself, in field or in a map field under cellKey, so the shadow's address can take its place.
+	cell       bool
+	cellKey    string
+	hasCellKey bool
 	// shadowField is the name of the field added for a shadow binding.
 	shadowField string
 
@@ -98,6 +99,8 @@ type Plan struct {
 	issued  map[Issue]bool
 	// failed are the registrations the conversion could not handle.
 	failed []failure
+	// boundCells tells the cleanup which allocated storage ended up bound to a flag or argument.
+	boundCells map[vCell]bool
 }
 
 type failure struct {
@@ -123,17 +126,20 @@ func (p *Plan) issue(pos token.Position, format string, args ...any) {
 // NewPlan decides how every registration maps onto kong.
 func NewPlan(g *Grammar) *Plan {
 	p := &Plan{
-		g:        g,
-		wrappers: map[*types.Named]*wrapperType{},
-		markers:  map[*types.Named]*wrapperType{},
-		issued:   map[Issue]bool{},
+		g:          g,
+		wrappers:   map[*types.Named]*wrapperType{},
+		markers:    map[*types.Named]*wrapperType{},
+		issued:     map[Issue]bool{},
+		boundCells: map[vCell]bool{},
 	}
 	// Discover the was-set wrapper types first, so a registration of a
 	// wrapper's value without its Set action is recognized wherever it is.
 	for _, c := range g.in.clauses {
-		if (c.kind == kindFlag || c.kind == kindArg) && c.action != nil && len(c.issues) == 0 {
+		if (c.kind == kindFlag || c.kind == kindArg) && len(c.flagActions) > 0 && len(c.issues) == 0 {
 			if o, f, ok := fieldOf(c.dst); ok {
-				p.wrapperFor(c.action, o, f)
+				for _, fa := range c.flagActions {
+					p.wrapperFor(fa.val, o, f)
+				}
 			}
 		}
 	}
@@ -143,6 +149,11 @@ func NewPlan(g *Grammar) *Plan {
 		}
 		if b := p.bind(c); b != nil {
 			p.bindings = append(p.bindings, b)
+			if b.cell {
+				if cell, ok := c.dst.(vCell); ok {
+					p.boundCells[cell] = true
+				}
+			}
 		} else if n := len(p.Issues); n > 0 {
 			p.failed = append(p.failed, failure{c, p.Issues[n-1].Reason})
 		}
@@ -167,6 +178,9 @@ func (p *Plan) bind(c *clause) *binding {
 	}
 	if _, ok := c.dst.(vStorage); ok {
 		b.mode = modeStorage
+		for _, fa := range c.flagActions {
+			p.keepAction(c, fa)
+		}
 		b.tag = p.tagFor(b, p.g.prog.identFromName(c.name))
 		return b
 	}
@@ -178,20 +192,28 @@ func (p *Plan) bind(c *clause) *binding {
 		}
 	}
 
-	dst := c.dst
-	if pv, ok := dst.(vPtr); ok && pv.o.parent != nil {
-		// A pointer to a struct-typed field, such as TimeVar's *time.Time.
-		dst = vFieldPtr{pv.o.parent, pv.o.pfield}
+	target := c.dst
+	if pv, ok := target.(vPtr); ok {
+		if pv.o.parent != nil {
+			// A pointer to a struct-typed field, such as TimeVar's *time.Time.
+			target = vFieldPtr{pv.o.parent, pv.o.pfield}
+		} else if c.dstExpr != nil && c.dstPkg != nil {
+			if u, ok := unparen(c.dstExpr).(*dst.UnaryExpr); ok && u.Op == token.AND {
+				if v, ok := c.dstPkg.objectOf(unparen(u.X)).(*types.Var); ok && !v.IsField() {
+					target = vVarPtr{v}
+				}
+			}
+		}
 	}
-	switch d := dst.(type) {
+	switch d := target.(type) {
 	case vFieldPtr:
 		b.field, b.holder = d.f, d.o
 	case vVarPtr:
 		b.dstVar = d.v
 	case vCell:
 		if b.inst != nil {
-			if o, f, ok := fieldHolding(b.inst, d); ok {
-				b.field, b.holder, b.cell = f, o, true
+			if home, ok := fieldHolding(b.inst, d); ok {
+				b.field, b.holder, b.cell, b.cellKey, b.hasCellKey = home.field, home.holder, true, home.key, home.hasKey
 				break
 			}
 		}
@@ -203,18 +225,23 @@ func (p *Plan) bind(c *clause) *binding {
 	}
 
 	wrapped := false
-	if c.action != nil {
-		w, wrapperObj, ok := p.wrapperFor(c.action, b.holder, b.field)
-		if ok {
-			b.wrapper, wrapped = w, true
-			b.field, b.holder = wrapperObj.pfield, wrapperObj.parent
-		} else if b.marks = p.foreignMark(c.action); b.marks == nil {
-			p.issue(c.pos, "%s %q: its Action callback has no kong equivalent", c.kind, c.name)
-			return nil
+	for _, fa := range c.flagActions {
+		if !wrapped {
+			if w, wrapperObj, ok := p.wrapperFor(fa.val, b.holder, b.field); ok {
+				b.wrapper, wrapped = w, true
+				b.field, b.holder = wrapperObj.pfield, wrapperObj.parent
+				continue
+			}
 		}
-		// Otherwise the action marks another value as given, as in
-		// .Action(c.Password.Set).StringVar(&c.Pipeline.Value).
-		// The mark stays, and the flag's own value is copied when it is given.
+		if b.marks == nil {
+			if m := p.foreignMark(fa.val); m != nil {
+				// The action marks another value as given, as in .Action(c.Password.Set).StringVar(&c.Pipeline.Value).
+				// The mark stays, and the flag's own value is copied when it is given.
+				b.marks = m
+				continue
+			}
+		}
+		p.keepAction(c, fa)
 	}
 	if !wrapped && b.holder != nil && b.holder.parent != nil {
 		if w := p.wrapperOf(b.holder.typ); w != nil && w.value == b.field {
@@ -795,10 +822,34 @@ func (p *Plan) tagFieldName(b *binding) string {
 // bindingType is the type of the value a flag writes, or nil.
 func bindingType(b *binding) types.Type {
 	switch {
+	case b.hasCellKey && b.field != nil:
+		return cellType(b)
 	case b.field != nil:
 		return deref(b.field.Type())
 	case b.dstVar != nil:
 		return deref(b.dstVar.Type())
+	}
+	return nil
+}
+
+// keepAction leaves fa for kongcompat to run, so its expression moves out of the constructor.
+func (p *Plan) keepAction(c *clause, fa flagAction) {
+	c.extraActions = append(c.extraActions, fa)
+	p.g.in.moved[fa.expr] = true
+}
+
+// cellType is the type of the value a cell destination points to, or nil when its field doesn't hold cells.
+func cellType(b *binding) types.Type {
+	t := b.field.Type().Underlying()
+	if b.hasCellKey {
+		mt, ok := t.(*types.Map)
+		if !ok {
+			return nil
+		}
+		t = mt.Elem().Underlying()
+	}
+	if p, ok := t.(*types.Pointer); ok {
+		return p.Elem()
 	}
 	return nil
 }
@@ -829,7 +880,9 @@ func (p *Plan) isSliceDest(b *binding) bool {
 		return ok
 	}
 	var t types.Type
-	if b.field != nil {
+	if b.hasCellKey && b.field != nil {
+		t = cellType(b)
+	} else if b.field != nil {
 		t = b.field.Type()
 	} else if b.dstVar != nil {
 		t = b.dstVar.Type()

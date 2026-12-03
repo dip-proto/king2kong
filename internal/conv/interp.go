@@ -51,6 +51,9 @@ type interp struct {
 	// time it ran.
 	// The cleanup uses them to tell grammar plumbing from real work.
 	stmtVals map[dst.Stmt][]value
+	// stmtCells and stmtNonCell record what each single-value assignment stored over all of its runs, so the cleanup only drops one when everything it stored went to flags.
+	stmtCells   map[dst.Stmt][]vCell
+	stmtNonCell map[dst.Stmt]bool
 	// globals holds the values of package-level variables whose
 	// initializers registered grammar, and specVals the values of each such
 	// declaration.
@@ -142,6 +145,8 @@ func newInterp(prog *Program) *interp {
 		prog:         prog,
 		touched:      map[dst.Stmt]bool{},
 		stmtVals:     map[dst.Stmt][]value{},
+		stmtCells:    map[dst.Stmt][]vCell{},
+		stmtNonCell:  map[dst.Stmt]bool{},
 		grammarCalls: map[*dst.CallExpr]bool{},
 		moved:        map[dst.Expr]bool{},
 		superseded:   map[dst.Expr]bool{},
@@ -309,7 +314,10 @@ func (in *interp) staticCallee(p *Package, c *dst.CallExpr) *types.Func {
 // build grammar, such as `var verbose = kingpin.Flag("verbose", "").Bool()`,
 // in the order Go runs them.
 func (in *interp) runPackageVars() {
-	for _, p := range in.prog.Packages {
+	pkgRank := in.pkgInitOrder()
+	pkgs := append([]*Package(nil), in.prog.Packages...)
+	slices.SortStableFunc(pkgs, func(a, b *Package) int { return cmp.Compare(pkgRank[a.Types], pkgRank[b.Types]) })
+	for _, p := range pkgs {
 		fr := &frame{pkg: p, vars: map[types.Object]value{}}
 		var specs []*dst.ValueSpec
 		for _, f := range p.Syntax {
@@ -907,6 +915,13 @@ func (in *interp) assign(fr *frame, s *dst.AssignStmt) {
 		}
 	}
 	in.stmtVals[s] = vals
+	if s.Tok == token.ASSIGN && len(s.Lhs) == 1 && len(vals) == 1 {
+		if cell, ok := vals[0].(vCell); ok {
+			in.stmtCells[s] = append(in.stmtCells[s], cell)
+		} else {
+			in.stmtNonCell[s] = true
+		}
+	}
 	if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
 		// x += y and the like: only a single numeric constant is followed.
 		v := value(vUnknown{})
@@ -1056,8 +1071,18 @@ func (in *interp) store(fr *frame, lhs dst.Expr, v value) {
 		// An element of a list or a map, as in endpoints[0] = url: the
 		// whole collection is no longer known, nor its aliases.
 		if plainExpr(l.X) {
-			if sl, ok := in.eval(fr, l.X).(vSlice); ok {
-				in.forgetAliases(fr, sl)
+			switch base := in.eval(fr, l.X).(type) {
+			case vSlice:
+				in.forgetAliases(fr, base)
+			case vMap:
+				if base.m != nil && len(in.logs) == 0 {
+					if k, ok := mapKeyOf(in.eval(fr, l.Index)); ok {
+						base.m.set(k, v)
+						return
+					}
+					base.m.known = false
+					return
+				}
 			}
 			in.store(fr, l.X, vUnknown{})
 		}
@@ -1377,10 +1402,20 @@ func mergeable(v value) bool {
 // isData reports whether v is plain data, not grammar.
 func isData(v value) bool {
 	switch v := v.(type) {
-	case vConst, vNil, vUnknown:
+	case nil, vConst, vNil, vUnknown:
 		return true
 	case vSlice:
 		return !slices.ContainsFunc(v.elems, func(e value) bool { return !isData(e) })
+	case vMap:
+		if v.m == nil {
+			return true
+		}
+		for _, k := range v.m.keys {
+			if !isData(v.m.entries[k]) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -1522,7 +1557,7 @@ func (in *interp) forgetFields(o *object, foreign bool, seen map[*object]bool) {
 	for i := range o.st.NumFields() {
 		f := o.st.Field(i)
 		switch v := o.fields[f].(type) {
-		case nil, vConst, vSlice, vNil:
+		case nil, vConst, vSlice, vMap, vNil:
 			switch typeUnder(f.Type()).(type) {
 			case *types.Basic, *types.Slice:
 				o.fields[f] = vUnknown{}
@@ -1719,7 +1754,7 @@ func (in *interp) rangeStmt(fr *frame, s *dst.RangeStmt) {
 	for i, e := range sl.elems {
 		if k, ok := s.Key.(*dst.Ident); ok && k.Name != "_" {
 			if o := fr.pkg.objectOf(k); o != nil {
-				fr.vars[o] = vConst{constant.MakeInt64(int64(i)), types.Typ[types.Int]}
+				fr.vars[o] = intConst(i)
 			}
 		}
 		if v, ok := s.Value.(*dst.Ident); ok && v.Name != "_" {
@@ -1787,11 +1822,35 @@ func (in *interp) multi(fr *frame, e dst.Expr) []value {
 		return in.call(fr, e)
 	case *dst.FuncLit:
 		return []value{vUnknown{}}
+	case *dst.TypeAssertExpr:
+		v := in.eval(fr, e.X)
+		if tup, ok := p.typeOf(e).(*types.Tuple); ok && tup.Len() == 2 {
+			return []value{v, vUnknown{}}
+		}
+		return []value{v}
 	case *dst.IndexExpr:
-		if sl, ok := in.eval(fr, e.X).(vSlice); ok {
-			if c, ok := in.eval(fr, e.Index).(vConst); ok {
-				if i, ok := constant.Int64Val(c.c); ok && int(i) < len(sl.elems) && i >= 0 {
-					return []value{sl.elems[i]}
+		base := in.eval(fr, e.X)
+		idx := in.eval(fr, e.Index)
+		switch b := base.(type) {
+		case vSlice:
+			if c, ok := idx.(vConst); ok {
+				if i, ok := constant.Int64Val(c.c); ok && int(i) < len(b.elems) && i >= 0 {
+					return []value{b.elems[i]}
+				}
+			}
+		case vMap:
+			if b.m != nil {
+				if k, ok := mapKeyOf(idx); ok {
+					v, exists := b.m.entries[k]
+					if !exists && b.m.known && b.m.elem != nil {
+						v = zeroValue(b.m.elem)
+					}
+					if exists || b.m.known {
+						if tup, ok := p.typeOf(e).(*types.Tuple); ok && tup.Len() == 2 {
+							return []value{v, vConst{constant.MakeBool(exists), types.Typ[types.Bool]}}
+						}
+						return []value{v}
+					}
 				}
 			}
 		}
@@ -1858,7 +1917,7 @@ func (in *interp) packageVar(v *types.Var) value {
 	}
 	fr := &frame{pkg: init.pkg, vars: map[types.Object]value{}}
 	switch val := in.eval(fr, init.expr).(type) {
-	case vConst, vSlice:
+	case vConst, vSlice, vMap:
 		return val
 	case vPtr, vObj:
 		// Every reader shares the one struct.
@@ -1998,7 +2057,7 @@ func (in *interp) unary(fr *frame, u *dst.UnaryExpr) value {
 	return vUnknown{}
 }
 
-func (in *interp) binary(fr *frame, b *dst.BinaryExpr) value {
+func (in *interp) binary(fr *frame, b *dst.BinaryExpr) (res value) {
 	switch b.Op {
 	case token.LAND, token.LOR:
 		l, lok := in.truth(fr, b.X)
@@ -2060,14 +2119,16 @@ func (in *interp) binary(fr *frame, b *dst.BinaryExpr) value {
 		// go/constant spells integer division QUO_ASSIGN.
 		op = token.QUO_ASSIGN
 	}
-	defer func() { _ = recover() }()
+	defer func() {
+		if recover() != nil {
+			res = vUnknown{}
+		}
+	}()
 	return fitType(constant.BinaryOp(xc.c, op, yc.c), t)
 }
 
-// convertConst converts a constant to the numeric, string or boolean type t,
-// truncating a float converted to an integer.
-// Non-constants and non-basic types are returned as they are, and any other
-// conversion gives vUnknown.
+// convertConst applies a conversion like int(x) to a constant, truncating floats the way Go does at run time.
+// Non-constants pass through unchanged, and a conversion it can't follow gives vUnknown.
 func convertConst(v value, t types.Type) value {
 	c, ok := v.(vConst)
 	if !ok || c.c == nil {
@@ -2075,7 +2136,7 @@ func convertConst(v value, t types.Type) value {
 	}
 	basic, ok := t.Underlying().(*types.Basic)
 	if !ok {
-		return v
+		return vUnknown{}
 	}
 	info := basic.Info()
 	switch {
@@ -2222,9 +2283,13 @@ func (in *interp) composite(fr *frame, cl *dst.CompositeLit, t types.Type) value
 			elemT = u.(*types.Array).Elem()
 		}
 		var elems []value
+		keyed := false
 		for _, el := range cl.Elts {
-			if _, ok := el.(*dst.KeyValueExpr); ok {
-				return vUnknown{}
+			if kv, ok := el.(*dst.KeyValueExpr); ok {
+				keyed = true
+				in.eval(fr, kv.Key)
+				in.evalTyped(fr, kv.Value, elemT)
+				continue
 			}
 			v := in.copyData(el, in.evalTyped(fr, el, elemT))
 			if prev, seen := in.eltVals[el]; !seen {
@@ -2234,10 +2299,30 @@ func (in *interp) composite(fr *frame, cl *dst.CompositeLit, t types.Type) value
 			}
 			elems = append(elems, v)
 		}
+		if keyed {
+			return vUnknown{}
+		}
 		if elems == nil {
 			elems = []value{}
 		}
 		return vSlice{elems}
+	case *types.Map:
+		m := newMapVal(u.Elem())
+		for _, el := range cl.Elts {
+			kv, ok := el.(*dst.KeyValueExpr)
+			if !ok {
+				m.known = false
+				continue
+			}
+			kvKey := in.evalTyped(fr, kv.Key, u.Key())
+			kvVal := in.copyData(kv.Value, in.evalTyped(fr, kv.Value, u.Elem()))
+			if k, ok := mapKeyOf(kvKey); ok {
+				m.set(k, kvVal)
+			} else {
+				m.known = false
+			}
+		}
+		return vMap{m}
 	case *types.Pointer:
 		if v, ok := in.composite(fr, cl, u.Elem()).(vObj); ok {
 			return vPtr{v.o}
@@ -2309,9 +2394,17 @@ func (in *interp) call(fr *frame, c *dst.CallExpr) []value {
 		}
 	}
 
-	args := make([]value, len(c.Args))
-	for i, a := range c.Args {
-		args[i] = in.eval(fr, a)
+	var args []value
+	if len(c.Args) == 1 {
+		if tup, ok := p.typeOf(c.Args[0]).(*types.Tuple); ok && tup.Len() > 1 {
+			args = in.multi(fr, c.Args[0])
+		}
+	}
+	if args == nil {
+		args = make([]value, len(c.Args))
+		for i, a := range c.Args {
+			args[i] = in.eval(fr, a)
+		}
 	}
 	if methodExpr && len(args) > 0 {
 		recv, args = args[0], args[1:]
@@ -2561,23 +2654,67 @@ func (in *interp) builtin(fr *frame, name string, c *dst.CallExpr) value {
 				return vCell{in.nextID}
 			}
 		}
+	case "make":
+		var size value
+		for i, a := range c.Args[1:] {
+			if v := in.eval(fr, a); i == 0 {
+				size = v
+			}
+		}
+		tv, ok := fr.pkg.tv(c.Args[0])
+		if !ok || tv.Type == nil {
+			return vUnknown{}
+		}
+		switch u := typeUnder(tv.Type).(type) {
+		case *types.Map:
+			return vMap{newMapVal(u.Elem())}
+		case *types.Slice:
+			if k, ok := size.(vConst); ok {
+				if n, ok := constant.Int64Val(k.c); ok && n == 0 {
+					return vSlice{[]value{}}
+				}
+			}
+		}
+		return vUnknown{}
+	case "len":
+		if len(c.Args) == 1 {
+			switch v := in.eval(fr, c.Args[0]).(type) {
+			case vSlice:
+				return intConst(len(v.elems))
+			case vMap:
+				if v.m != nil && v.m.known {
+					return intConst(len(v.m.entries))
+				}
+			case vConst:
+				if v.c.Kind() == constant.String {
+					return intConst(len(constant.StringVal(v.c)))
+				}
+			}
+		}
+		return vUnknown{}
 	case "append":
 		if len(c.Args) == 0 {
 			return vUnknown{}
 		}
-		base, ok := in.eval(fr, c.Args[0]).(vSlice)
-		if !ok {
-			if _, isNil := in.eval(fr, c.Args[0]).(vNil); !isNil {
-				return vUnknown{}
-			}
+		first := in.eval(fr, c.Args[0])
+		base, known := first.(vSlice)
+		if !known {
+			_, known = first.(vNil)
 		}
 		elems := append([]value{}, base.elems...)
 		for i, a := range c.Args[1:] {
 			v := in.eval(fr, a)
+			if !known {
+				continue
+			}
 			if c.Ellipsis && i == len(c.Args)-2 {
+				if _, isNil := v.(vNil); isNil {
+					continue
+				}
 				s, ok := v.(vSlice)
 				if !ok {
-					return vUnknown{}
+					known = false
+					continue
 				}
 				for _, e := range s.elems {
 					elems = append(elems, in.copyValue(e))
@@ -2586,6 +2723,9 @@ func (in *interp) builtin(fr *frame, name string, c *dst.CallExpr) value {
 			}
 			// A struct appended by value is a copy.
 			elems = append(elems, in.copyData(a, v))
+		}
+		if !known {
+			return vUnknown{}
 		}
 		return vSlice{elems}
 	}
@@ -2799,16 +2939,16 @@ func (in *interp) seeded(dst value) bool {
 		}
 		return false
 	}
-	fp, ok := dst.(vFieldPtr)
-	if !ok {
-		return false
-	}
-	switch v := fp.o.fields[fp.f].(type) {
+	v, t := in.priorValue(dst)
+	switch v := v.(type) {
 	case vSlice:
 		return len(v.elems) > 0
+	case vMap:
+		return v.m != nil && (len(v.m.entries) > 0 || !v.m.known)
 	case vUnknown:
-		_, isMap := typeUnder(fp.f.Type()).(*types.Map)
-		return isMap && fp.o.known
+		fp, isField := dst.(vFieldPtr)
+		_, isMap := typeUnder(t).(*types.Map)
+		return isField && isMap && fp.o.known
 	}
 	return false
 }

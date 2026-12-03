@@ -150,12 +150,10 @@ func (in *interp) findRoots() []*types.Func {
 	return roots
 }
 
-// initOrder sorts functions in the order Go sets the program up.
-// Packages come after the ones they import.
-// Within a package, init functions come first, in source order, then the
-// rest by name.
-func (in *interp) initOrder() func(a, b *types.Func) int {
+// pkgInitOrder ranks packages so that each one comes after the packages it imports.
+func (in *interp) pkgInitOrder() map[*types.Package]int {
 	rank := map[*types.Package]int{}
+	nextRank := 0
 	var visit func(p *types.Package)
 	visit = func(p *types.Package) {
 		if _, seen := rank[p]; seen {
@@ -165,11 +163,18 @@ func (in *interp) initOrder() func(a, b *types.Func) int {
 		for _, imp := range p.Imports() {
 			visit(imp)
 		}
-		rank[p] = len(rank)
+		rank[p] = nextRank
+		nextRank++
 	}
 	for _, p := range in.prog.Packages {
 		visit(p.Types)
 	}
+	return rank
+}
+
+// initOrder sorts functions the way Go sets up a program: imported packages first, then init functions in source order, then everything else by name.
+func (in *interp) initOrder() func(a, b *types.Func) int {
+	rank := in.pkgInitOrder()
 	return func(a, b *types.Func) int {
 		if c := cmp.Compare(rank[a.Pkg()], rank[b.Pkg()]); c != 0 {
 			return c
@@ -229,6 +234,13 @@ func (in *interp) resolveInstances() {
 		for _, f := range c.children {
 			if o, _, ok := fieldOf(f.dst); ok {
 				owners[o.root()]++
+			}
+		}
+		if len(owners) == 0 {
+			for _, a := range c.actions {
+				if o := structObj(a.recv); o != nil {
+					owners[o.root()]++
+				}
 			}
 		}
 		if len(owners) == 1 {
@@ -373,8 +385,8 @@ func flagExtra(c *clause) string {
 	if c.hasDefault {
 		parts = append(parts, fmt.Sprintf("default=%q", c.defaults))
 	}
-	if c.action != nil {
-		parts = append(parts, "action="+describeDst(c.action))
+	for _, fa := range c.flagActions {
+		parts = append(parts, "action="+describeDst(fa.val))
 	}
 	if len(c.enum) > 0 {
 		parts = append(parts, "enum="+strings.Join(c.enum, ","))

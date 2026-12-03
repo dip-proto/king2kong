@@ -4,11 +4,18 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 
 	"github.com/dave/dst"
 )
 
 type clauseKind int
+
+type flagAction struct {
+	val  value
+	expr dst.Expr
+	pkg  *Package
+}
 
 const (
 	kindApp clauseKind = iota
@@ -91,11 +98,12 @@ type clause struct {
 	localHelp bool
 	// hintSources are the hints computed at run time, in the order kingpin
 	// asked them.
-	hintSources []hintSource
-	noEnvar     bool
-	action      value
-	bind        string
-	dst         value
+	hintSources  []hintSource
+	noEnvar      bool
+	flagActions  []flagAction
+	extraActions []flagAction
+	bind         string
+	dst          value
 	// prior is what dst held when the program parsed, if hasPrior.
 	// priorTaken is set once that has been looked at.
 	prior      string
@@ -218,11 +226,14 @@ type callSite struct {
 
 // isCumulative reports whether an argument or flag accepts repeated values.
 func (c *clause) isCumulative() bool {
-	switch c.bind {
-	case "StringsVar", "Strings", "IntsVar", "Ints", "EnumsVar", "Enums", "StringMapVar", "StringMap", "Int64ListVar", "BoolListVar":
+	base := strings.TrimSuffix(c.bind, "Var")
+	switch base {
+	case "Strings", "Ints", "Uints", "Enums", "StringMap",
+		"ExistingFiles", "ExistingDirs", "ExistingFilesOrDirs",
+		"HexBytesList", "ResolvedIPList":
 		return true
 	}
-	return false
+	return strings.HasSuffix(base, "List")
 }
 
 // actionLit is a function literal given to Action.

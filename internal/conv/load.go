@@ -156,7 +156,8 @@ func loadDecorated(cfg *packages.Config, patterns ...string) ([]*decorator.Packa
 			}
 			p.Decorator = decorator.NewDecoratorFromPackage(pkg)
 			for _, f := range pkg.Syntax {
-				if !goFiles[pkg.Fset.File(f.Pos()).Name()] {
+				tf := pkg.Fset.File(f.Pos())
+				if tf == nil || !goFiles[tf.Name()] {
 					continue
 				}
 				file, err := p.Decorator.DecorateFile(f)
@@ -204,13 +205,11 @@ func Load(dir string, patterns ...string) (*Program, error) {
 		return nil, fmt.Errorf("type errors in target:\n%s", strings.Join(errs, "\n"))
 	}
 	names := map[string]string{}
-	seen := map[*types.Package]bool{}
-	var visit func(t *types.Package)
-	visit = func(t *types.Package) {
-		if t == nil || seen[t] {
-			return
-		}
-		seen[t] = true
+	var roots []*types.Package
+	for _, p := range prog.Packages {
+		roots = append(roots, p.Types)
+	}
+	eachImported(func(t *types.Package) {
 		names[t.Path()] = t.Name()
 		if isKingpin(t) {
 			prog.kingpin[t.Path()] = true
@@ -224,17 +223,32 @@ func Load(dir string, patterns ...string) (*Program, error) {
 				}
 			}
 		}
-		for _, imp := range t.Imports() {
-			visit(imp)
-		}
-	}
+	}, roots...)
 	for _, p := range prog.Packages {
-		visit(p.Types)
 		p.names = names
 	}
 	prog.index()
 	prog.learnInitialisms()
 	return prog, nil
+}
+
+// eachImported calls f once for each of roots and every package they import, directly or not.
+func eachImported(f func(*types.Package), roots ...*types.Package) {
+	seen := map[*types.Package]bool{}
+	var visit func(*types.Package)
+	visit = func(t *types.Package) {
+		if t == nil || seen[t] {
+			return
+		}
+		seen[t] = true
+		f(t)
+		for _, imp := range t.Imports() {
+			visit(imp)
+		}
+	}
+	for _, t := range roots {
+		visit(t)
+	}
 }
 
 func (prog *Program) index() {
@@ -269,8 +283,16 @@ func (prog *Program) index() {
 					}
 				}
 			}
+			kingpinBindArgs := map[dst.Expr]bool{}
 			dst.Inspect(f, func(n dst.Node) bool {
 				switch n := n.(type) {
+				case *dst.CallExpr:
+					// A call comes before its arguments, so a binder's &dst is known by the time the walk reaches it.
+					if sel, ok := n.Fun.(*dst.SelectorExpr); ok && bindMethods[sel.Sel.Name] && prog.isKingpinType(p.typeOf(sel.X)) {
+						if i := bindDstIndex(sel.Sel.Name); i < len(n.Args) {
+							kingpinBindArgs[unparen(n.Args[i])] = true
+						}
+					}
 				case *dst.AssignStmt:
 					for _, lhs := range n.Lhs {
 						prog.markWritten(p, lhs)
@@ -278,7 +300,7 @@ func (prog *Program) index() {
 				case *dst.IncDecStmt:
 					prog.markWritten(p, n.X)
 				case *dst.UnaryExpr:
-					if n.Op == token.AND {
+					if n.Op == token.AND && !kingpinBindArgs[n] {
 						prog.markWritten(p, n.X)
 					}
 				}

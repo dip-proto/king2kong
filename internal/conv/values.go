@@ -73,6 +73,58 @@ type vFunc struct {
 // vSlice is a slice or array literal, or the variadic tail of a call.
 type vSlice struct{ elems []value }
 
+// mapKey is a constant map key in a comparable form.
+type mapKey struct {
+	kind constant.Kind
+	s    string
+	i    int64
+	b    bool
+}
+
+func mapKeyOf(v value) (mapKey, bool) {
+	c, ok := v.(vConst)
+	if !ok || c.c == nil {
+		return mapKey{}, false
+	}
+	switch c.c.Kind() {
+	case constant.String:
+		return mapKey{kind: constant.String, s: constant.StringVal(c.c)}, true
+	case constant.Int:
+		if i, ok := constant.Int64Val(c.c); ok {
+			return mapKey{kind: constant.Int, i: i}, true
+		}
+	case constant.Bool:
+		return mapKey{kind: constant.Bool, b: constant.BoolVal(c.c)}, true
+	}
+	return mapKey{}, false
+}
+
+type mapVal struct {
+	entries map[mapKey]value
+	keys    []mapKey
+	elem    types.Type
+	known   bool
+}
+
+func newMapVal(elem types.Type) *mapVal {
+	return &mapVal{entries: map[mapKey]value{}, elem: elem, known: true}
+}
+
+// set stores v under k, keeping the keys in insertion order.
+func (m *mapVal) set(k mapKey, v value) {
+	if _, exists := m.entries[k]; !exists {
+		m.keys = append(m.keys, k)
+	}
+	m.entries[k] = v
+}
+
+// vMap is a map literal or a map made with make.
+type vMap struct{ m *mapVal }
+
+func intConst(n int) vConst {
+	return vConst{constant.MakeInt64(int64(n)), types.Typ[types.Int]}
+}
+
 func (vUnknown) isValue()  {}
 func (vNil) isValue()      {}
 func (vConst) isValue()    {}
@@ -85,6 +137,7 @@ func (vCell) isValue()     {}
 func (vStorage) isValue()  {}
 func (vFunc) isValue()     {}
 func (vSlice) isValue()    {}
+func (vMap) isValue()      {}
 
 // object is a struct value tracked by the interpreter.
 // A known object comes from a composite literal or a zero declaration, so a
@@ -151,6 +204,8 @@ func isNonNil(v value) (nonNil, known bool) {
 		return v.fn != nil, true
 	case vSlice:
 		return v.elems != nil, true
+	case vMap:
+		return v.m != nil, true
 	}
 	return false, false
 }

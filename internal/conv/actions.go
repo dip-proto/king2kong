@@ -44,9 +44,6 @@ func (c *converter) convertActions() {
 		h := c.hookFor(n.typ)
 		h.actions = append(h.actions, calls...)
 		// The receiver must not hide what the calls name, as in run().
-		if h.outer == nil {
-			h.outer = map[string]bool{}
-		}
 		for _, call := range calls {
 			if name, _, _ := strings.Cut(call, "("); !strings.HasPrefix(name, c.recvPlaceholder+".") {
 				name, _, _ = strings.Cut(name, ".")
@@ -67,14 +64,15 @@ func (c *converter) convertAction(n *node, fn vFunc, elsewhere bool) string {
 		return ""
 	}
 	sig := fn.fn.Type().(*types.Signature)
-	if sig.Params().Len() != 1 || sig.Results().Len() != 1 || !c.prog.isKingpinType(sig.Params().At(0).Type()) {
+	if !c.isActionSig(sig) {
 		c.issue(cl.pos, "%s, %s, does not have kingpin's Action signature", what, fn.fn.Name())
 		return ""
 	}
-	param := sig.Params().At(0)
-	if c.usesObject(fd, param) {
-		c.issue(fd.pkg.position(fd.decl), "%s, %s, reads its *kingpin.ParseContext; run it by hand after parsing", what, fn.fn.Name())
-		return ""
+	for i := 0; i < sig.Params().Len(); i++ {
+		if c.usesObject(fd, sig.Params().At(i)) {
+			c.issue(fd.pkg.position(fd.decl), "%s, %s, reads its *kingpin.ParseContext; run it by hand after parsing", what, fn.fn.Name())
+			return ""
+		}
 	}
 	if elsewhere {
 		c.issue(fd.pkg.position(fd.decl), "%s, %s, is also used elsewhere with its kingpin signature", what, fn.fn.Name())
@@ -121,7 +119,9 @@ func (c *converter) convertAction(n *node, fn vFunc, elsewhere bool) string {
 	if pruned.params == nil {
 		pruned.params = map[int]bool{}
 	}
-	pruned.params[0] = true
+	for i := 0; i < sig.Params().Len(); i++ {
+		pruned.params[i] = true
+	}
 	c.pruned[fn.fn] = pruned
 	return call
 }
@@ -191,6 +191,32 @@ func (c *converter) importsAllow(from, to *types.Package) bool {
 	return c.imports.canAdd(from.Path(), to.Path())
 }
 
+// actionParams is the most parameters a kingpin Action callback takes.
+func (prog *Program) actionParams() int {
+	if prog.kingpinV3 {
+		return 2
+	}
+	return 1
+}
+
+func (c *converter) isActionSig(sig *types.Signature) bool {
+	n := sig.Params().Len()
+	if sig.Results().Len() != 1 || n != 1 && n != c.prog.actionParams() {
+		return false
+	}
+	for i := range n {
+		if !c.prog.isKingpinType(sig.Params().At(i).Type()) {
+			return false
+		}
+	}
+	return true
+}
+
+// visibleFrom reports whether code in pkg can import the package of o and use o.
+func (c *converter) visibleFrom(o types.Object, pkg *types.Package) bool {
+	return o.Exported() && o.Pkg().Name() != "main" && importable(o.Pkg().Path(), pkg.Path()) && c.importsAllow(pkg, o.Pkg())
+}
+
 // funcRef is how code in package pkg refers to the function fn.
 func (c *converter) funcRef(fn *types.Func, pkg *types.Package, imports map[string]string) string {
 	if fn.Pkg() == pkg {
@@ -200,13 +226,8 @@ func (c *converter) funcRef(fn *types.Func, pkg *types.Package, imports map[stri
 }
 
 func (c *converter) isObject(v value, o *object) bool {
-	switch v := v.(type) {
-	case vPtr:
-		return v.o == o
-	case vObj:
-		return v.o == o
-	}
-	return false
+	so := structObj(v)
+	return o != nil && so != nil && (so == o || so.root() == o)
 }
 
 // usesObject reports whether the body of fd refers to o.
@@ -349,7 +370,7 @@ func (c *converter) actionLitProblem(al actionLit) string {
 	p := al.pkg
 	lit := al.lit
 	params := lit.Type.Params.List
-	if len(params) > 1 || lit.Type.Results == nil || len(lit.Type.Results.List) != 1 {
+	if lit.Type.Params.NumFields() > c.prog.actionParams() || lit.Type.Results == nil || len(lit.Type.Results.List) != 1 {
 		return "does not have kingpin's Action signature"
 	}
 	n := p.astOf(lit)
@@ -357,9 +378,13 @@ func (c *converter) actionLitProblem(al actionLit) string {
 		return "cannot be located"
 	}
 	inside := func(o types.Object) bool { return o.Pos() >= n.Pos() && o.Pos() <= n.End() }
-	var paramObj types.Object
-	if len(params) == 1 && len(params[0].Names) == 1 {
-		paramObj = p.objectOf(params[0].Names[0])
+	paramObjs := map[types.Object]bool{}
+	for _, fl := range params {
+		for _, nm := range fl.Names {
+			if po := p.objectOf(nm); po != nil {
+				paramObjs[po] = true
+			}
+		}
 	}
 	why := ""
 	dst.Inspect(lit.Body, func(node dst.Node) bool {
@@ -371,8 +396,8 @@ func (c *converter) actionLitProblem(al actionLit) string {
 		switch {
 		case c.main != nil && c.main.local != nil && o != nil && c.main.repl[o] != (replacement{}):
 			why = "uses " + id.Name + ", which became a field of a cli local to " + c.main.local.Name.Name
-		case o == nil || o.Pkg() == nil || o.Parent() == nil || o.Parent() == o.Pkg().Scope() || inside(o) && o != paramObj:
-		case o == paramObj:
+		case o == nil || o.Pkg() == nil || o.Parent() == nil || o.Parent() == o.Pkg().Scope() || inside(o) && !paramObjs[o]:
+		case paramObjs[o]:
 			why = "reads its *kingpin.ParseContext"
 		default:
 			why = "uses " + id.Name + " from its surroundings"

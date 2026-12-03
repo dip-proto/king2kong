@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 
 	"github.com/dave/dst"
@@ -196,7 +197,7 @@ func (in *interp) kingpinMethod(fr *frame, c *dst.CallExpr, cl *clause, name str
 	if cl.kind == kindFlag || cl.kind == kindArg || !runtimeMethods[name] {
 		in.markTouched()
 		in.grammarCalls[c] = true
-		if len(fr.conds) > len(cl.conds) && !creates[name] && !bindMethods[name] && !valueMethods[name] {
+		if len(fr.conds) > len(cl.conds) && !creates[name] && !bindMethods[name] && !isValueMethod(name) {
 			// For example `if x { f.Required() }` on a flag created
 			// outside the if.
 			cl.issue(fmt.Sprintf("%s is applied under a condition, which a struct tag cannot express", name))
@@ -235,6 +236,9 @@ func (in *interp) kingpinMethod(fr *frame, c *dst.CallExpr, cl *clause, name str
 			}
 			if n == "help" {
 				return []value{vClause{in.helpClause(cl)}}
+			}
+			if n == "version" && cl.kind == kindApp && cl.versionFlag != nil {
+				return []value{vClause{in.versionClause(cl)}}
 			}
 			return []value{vNil{}}
 		case "Alias":
@@ -397,12 +401,15 @@ func (in *interp) kingpinMethod(fr *frame, c *dst.CallExpr, cl *clause, name str
 				in.moved[c.Args[0]] = true
 			}
 			return self
-		case "Action", "PreAction":
-			if len(args) == 1 && name == "Action" && cl.action == nil {
-				cl.action = args[0]
+		case "Action":
+			if len(args) == 1 && len(c.Args) == 1 {
+				cl.flagActions = append(cl.flagActions, flagAction{val: args[0], expr: c.Args[0], pkg: fr.pkg})
 			} else {
 				cl.issue(name + " callback has no kong equivalent")
 			}
+			return self
+		case "PreAction":
+			cl.issue(name + " callback has no kong equivalent")
 			return self
 		case "Model", "FullCommand":
 			in.escapes = append(in.escapes, escape{pos: pos, what: "runtime use of a kingpin flag: " + name})
@@ -412,10 +419,11 @@ func (in *interp) kingpinMethod(fr *frame, c *dst.CallExpr, cl *clause, name str
 			in.bindVar(fr, c, cl, name, args)
 			return nil
 		}
-		if valueMethods[name] {
+		if isValueMethod(name) {
 			// kingpin allocates the value and hands back a pointer to it.
 			// The conversion turns that storage into a grammar field.
-			in.bindVar(fr, c, cl, name+"Var", append([]value{vStorage{cl}}, args...))
+			at := min(bindDstIndex(name+"Var"), len(args))
+			in.bindVar(fr, c, cl, name+"Var", slices.Insert(slices.Clone(args), at, value(vStorage{cl})))
 			cl.bind = name
 			if p, ok := fr.pkg.typeOf(c).(*types.Pointer); ok {
 				cl.storageType = p.Elem()
@@ -473,8 +481,9 @@ var bindMethods = map[string]bool{
 	"StringVar": true, "BoolVar": true, "NegatableBoolVar": true,
 	"IntVar": true, "Int8Var": true, "Int16Var": true, "Int32Var": true, "Int64Var": true,
 	"UintVar": true, "Uint8Var": true, "Uint16Var": true, "Uint32Var": true, "Uint64Var": true,
-	"Float32Var": true, "Float64Var": true, "DurationVar": true, "TimeVar": true,
-	"StringsVar": true, "IntsVar": true, "Int64ListVar": true, "BoolListVar": true,
+	"FloatVar": true, "Float32Var": true, "Float64Var": true, "DurationVar": true, "TimeVar": true,
+	"StringsVar": true, "IntsVar": true, "UintsVar": true, "Int64ListVar": true, "BoolListVar": true,
+	"NegatableBoolListVar": true, "TimeListVar": true,
 	"EnumVar": true, "EnumsVar": true, "StringMapVar": true,
 	"ExistingFileVar": true, "ExistingDirVar": true, "ExistingFileOrDirVar": true,
 	"URLVar": true, "IPVar": true, "TCPVar": true, "SetValue": true, "CounterVar": true,
@@ -484,37 +493,32 @@ var bindMethods = map[string]bool{
 	"Float64ListVar": true, "Float32ListVar": true, "Int8ListVar": true, "Int16ListVar": true,
 	"Int32ListVar": true, "UintListVar": true, "Uint8ListVar": true, "Uint16ListVar": true,
 	"Uint32ListVar": true, "Uint64ListVar": true, "DurationListVar": true, "HexBytesVar": true,
-	"ResolvedIPVar": true, "TCPListVar": true, "OpenFileVar": true,
+	"HexBytesListVar": true, "ResolvedIPVar": true, "ResolvedIPListVar": true, "TCPListVar": true, "OpenFileVar": true,
 }
 
-// valueMethods return a pointer to fresh storage rather than binding a field.
-var valueMethods = map[string]bool{
-	"String": true, "Bool": true, "Int": true, "Int8": true, "Int16": true, "Int32": true,
-	"Int64": true, "Uint": true, "Uint8": true, "Uint16": true, "Uint32": true, "Uint64": true,
-	"Float32": true, "Float64": true, "Duration": true, "Strings": true, "Ints": true,
-	"Int64List": true, "Enum": true, "Enums": true, "Counter": true, "ExistingFile": true,
-	"ExistingDir": true, "ExistingFileOrDir": true, "URL": true, "IP": true, "StringMap": true,
-	"NegatableBool": true, "Time": true, "File": true, "TCP": true, "Bytes": true,
-	"ExistingFiles": true, "ExistingDirs": true, "ExistingFilesOrDirs": true, "Regexp": true,
-	"RegexpList": true, "URLList": true, "IPList": true, "BoolList": true, "Float64List": true,
-	"Float32List": true, "Int8List": true, "Int16List": true, "Int32List": true, "UintList": true,
-	"Uint8List": true, "Uint16List": true, "Uint32List": true, "Uint64List": true,
-	"DurationList": true, "HexBytes": true, "ResolvedIP": true, "TCPList": true, "OpenFile": true,
+// isValueMethod reports whether name returns a pointer to fresh storage rather than binding a field, as String does for StringVar.
+func isValueMethod(name string) bool {
+	return bindMethods[name+"Var"]
+}
+
+// bindDstIndex is the position of the destination among a binder's arguments.
+func bindDstIndex(method string) int {
+	if method == "TimeVar" || method == "TimeListVar" {
+		// These take the time layout first.
+		return 1
+	}
+	return 0
 }
 
 func (in *interp) bindVar(fr *frame, call *dst.CallExpr, cl *clause, method string, args []value) {
 	cl.bind = method
-	target := 0
-	if method == "TimeVar" {
-		// TimeVar(layout, &dst) puts the layout first.
-		if len(args) >= 1 {
-			if s, ok := constString(args[0]); ok {
-				cl.format, cl.hasFormat = s, true
-			} else {
-				cl.issue("time layout is not a constant")
-			}
+	target := bindDstIndex(method)
+	if target > 0 && len(args) > 0 {
+		if s, ok := constString(args[0]); ok {
+			cl.format, cl.hasFormat = s, true
+		} else {
+			cl.issue("time layout is not a constant")
 		}
-		target = 1
 	}
 	if len(args) <= target {
 		cl.issue(method + " has no destination")
@@ -547,8 +551,12 @@ func (in *interp) bindVar(fr *frame, call *dst.CallExpr, cl *clause, method stri
 		}
 		// Options from a package-level variable are only known at run
 		// time, so the conversion checks them in a hook, not a tag.
-		if call.Ellipsis && len(call.Args) == target+2 {
-			if v, ok := fr.pkg.objectOf(call.Args[target+1]).(*types.Var); ok && v.Parent() == v.Pkg().Scope() {
+		optIdx := target + 1
+		if _, isStorage := cl.dst.(vStorage); isStorage {
+			optIdx = target
+		}
+		if call.Ellipsis && len(call.Args) == optIdx+1 {
+			if v, ok := fr.pkg.objectOf(call.Args[optIdx]).(*types.Var); ok && v.Parent() == v.Pkg().Scope() {
 				cl.enumVar = v
 				break
 			}
@@ -575,8 +583,13 @@ func (in *interp) bindVar(fr *frame, call *dst.CallExpr, cl *clause, method stri
 
 // fieldOf returns the struct field a destination points at, if any.
 func fieldOf(v value) (*object, *types.Var, bool) {
-	if fp, ok := v.(vFieldPtr); ok {
-		return fp.o, fp.f, true
+	switch d := v.(type) {
+	case vFieldPtr:
+		return d.o, d.f, true
+	case vPtr:
+		if d.o != nil && d.o.parent != nil && d.o.pfield != nil {
+			return d.o.parent, d.o.pfield, true
+		}
 	}
 	return nil, nil, false
 }
