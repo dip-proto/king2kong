@@ -177,18 +177,13 @@ func main() {
 // convertProbe converts a kingpin v2 module named probe, made of the given files.
 func convertProbe(t *testing.T, files map[string]string) *Result {
 	t.Helper()
-	dir := t.TempDir()
-	for _, name := range []string{"go.mod", "go.sum"} {
-		b, err := os.ReadFile(filepath.Join("testdata", "classic", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		writeFile(t, filepath.Join(dir, name), strings.Replace(string(b), "module classic", "module probe", 1))
-	}
-	for name, src := range files {
-		writeFile(t, filepath.Join(dir, name), src)
-	}
-	prog, err := Load(dir, "./...")
+	return convertProbeFrom(t, "classic", files)
+}
+
+// convertProbeFrom is convertProbe with the dependencies of another testdata app, to pick a different kingpin.
+func convertProbeFrom(t *testing.T, app string, files map[string]string) *Result {
+	t.Helper()
+	prog, err := Load(probeModule(t, app, files), "./...")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,4 +192,20 @@ func convertProbe(t *testing.T, files map[string]string) *Result {
 		t.Fatal(err)
 	}
 	return res
+}
+
+func probeModule(t *testing.T, app string, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"go.mod", "go.sum"} {
+		b, err := os.ReadFile(filepath.Join("testdata", app, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, name), strings.Replace(string(b), "module "+app, "module probe", 1))
+	}
+	for name, src := range files {
+		writeFile(t, filepath.Join(dir, name), src)
+	}
+	return dir
 }
